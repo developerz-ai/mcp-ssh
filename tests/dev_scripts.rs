@@ -325,6 +325,63 @@ fn resources_plan_never_exceeds_cpus_or_memory() {
     );
 }
 
+/// A cgroup fixture (v1 memory + cpu, plus v2 `memory.max`/`cpu.max`) the planner is
+/// pointed at with CGROUP_ROOT/CGROUP_PROC; returns what `plan_jobs 2.5` prints.
+fn plan_under(proc_cgroup: &str, files: &[(&str, &str)]) -> usize {
+    let temp = tempfile::tempdir().expect("fixture dir");
+    for (path, body) in files {
+        let file = temp.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, body).unwrap();
+    }
+    let proc_file = temp.path().join("proc-cgroup");
+    fs::write(&proc_file, proc_cgroup).unwrap();
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(". bin/resources.sh && plan_jobs 2.5")
+        .current_dir(REPO_ROOT)
+        .env("CGROUP_ROOT", temp.path())
+        .env("CGROUP_PROC", &proc_file)
+        .output()
+        .expect("run plan_jobs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+#[test]
+fn resources_plan_follows_the_cgroup_limits_of_the_process() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    // v1: the controller's membership names /job; its 5 GiB beats an unlimited root -> 2 jobs.
+    let v1 = [
+        ("memory/job/memory.limit_in_bytes", "5368709120\n"),
+        ("memory/memory.limit_in_bytes", "9223372036854771712\n"),
+    ];
+    assert_eq!(plan_under("5:memory:/job\n", &v1), 2.min(cpus));
+    // v2: a tighter ancestor (4 GiB on /a) beats a looser leaf (8 GiB on /a/b) -> 1 job.
+    let v2 = [
+        ("a/b/memory.max", "8589934592\n"),
+        ("a/memory.max", "4294967296\n"),
+    ];
+    assert_eq!(plan_under("0::/a/b\n", &v2), 1);
+    // A CPU quota of 2 cores caps the plan whatever the memory (v2 cpu.max, then v1 cfs quota).
+    assert_eq!(
+        plan_under("0::/a\n", &[("a/cpu.max", "200000 100000\n")]),
+        2.min(cpus)
+    );
+    let cfs = [
+        ("cpu/job/cpu.cfs_quota_us", "100000\n"),
+        ("cpu/job/cpu.cfs_period_us", "100000\n"),
+    ];
+    assert_eq!(plan_under("4:cpu,cpuacct:/job\n", &cfs), 1);
+}
+
 fn assert_status(output: &Output, expected: i32) {
     assert_eq!(
         output.status.code(),
