@@ -32,14 +32,23 @@ _membership() {
   fi
 }
 
-# _cgroup_mounts <v1-controller|v2>: "<root>\t<mount point>" of every mount of that hierarchy in
-# mountinfo (`<id> <parent> <dev> <root> <mount point> <opts> [tags] - <fstype> <src> <super opts>`),
-# octal escapes (`\040`) decoded, a mount covered by a later one on the same point skipped. A
-# container often mounts a SUBTREE, so root is not always `/`, and a v1 controller sits wherever it
-# is mounted (`cpu,cpuacct`, not always a `cpu` alias).
-_cgroup_mounts() {
-  [[ -r $CGROUP_MOUNTINFO ]] || return 0
-  awk -v want="$1" '
+# _cgroup_dirs <v1-controller|v2>: NUL-terminated, every directory whose limits bound this process
+# in that hierarchy, deepest first. Read from /proc/self/mountinfo
+# (`<id> <parent> <dev> <root> <mount point> <opts> [tags] - <fstype> <src> <super opts>`), with
+# octal escapes (`\040`, `\012`) decoded and every byte of a path kept:
+# - membership and mount root are both paths from the cgroup namespace root, so `/tenant/job` under
+#   `/tenant` mounted at /sys/fs/cgroup is /sys/fs/cgroup/job, and a v1 controller is found wherever
+#   it is mounted (`cpu,cpuacct`, not always a `cpu` alias);
+# - a root of `/..` shows an ANCESTOR of the namespace root: a process inside it has no name we can
+#   know there, but the mount point's limit still bounds it; a membership climbing past the root
+#   (`/../../x` under `/..`) is outside the mount;
+# - a mount covered by a child mounted on the same mount point (the kernel's stack, whatever the
+#   row order) is not what that path reads, nor is a directory another mount sits on or above.
+_cgroup_dirs() {
+  local member
+  member=$(_membership "$1")
+  [[ -n $member && -r $CGROUP_MOUNTINFO ]] || return 0
+  CGROUP_MEMBER=$member awk -v want="$1" '
     function unescape(s,   out, i) {
       out = ""
       for (i = 1; i <= length(s); i++) {
@@ -50,61 +59,54 @@ _cgroup_mounts() {
       }
       return out
     }
-    {
-      # mountinfo lists mounts in mount order: a later mount on the same mount point covers the
-      # earlier one, whatever its type, so only the last line per mount point is visible.
-      top[$5] = NR; point[NR] = $5; line[NR] = ""
-      for (sep = 7; sep <= NF && $sep != "-"; sep++) ;
-      fstype = $(sep + 1)
-      if (want == "v2") { if (fstype != "cgroup2") next }
-      else {
-        if (fstype != "cgroup") next
-        n = split($(sep + 3), opts, ","); hit = 0
-        for (i = 1; i <= n; i++) if (opts[i] == want) hit = 1
-        if (!hit) next
+    # UP: how many leading `..` segments climb above the namespace root; REST: the path below.
+    function split_up(path,   seg, m, i, leading) {
+      m = split(path, seg, "/"); UP = 0; REST = ""; leading = 1
+      for (i = 1; i <= m; i++) {
+        if (seg[i] == "") continue
+        if (leading && seg[i] == "..") { UP++; continue }
+        leading = 0; REST = REST "/" seg[i]
       }
-      line[NR] = unescape($4) "\t" unescape($5)
     }
-    END { for (r = 1; r <= NR; r++) if (line[r] != "" && top[point[r]] == r) print line[r] }' "$CGROUP_MOUNTINFO"
-}
-
-# _visible_dirs <mount root> <mount point> <membership>: the directory of the membership and of each
-# ancestor the mount shows, deepest first. Both paths are from the cgroup namespace root: `/tenant/job`
-# under `/tenant` mounted at /sys/fs/cgroup is /sys/fs/cgroup/job. A root of `/..` shows an ANCESTOR of
-# the namespace root: a process inside it has no name we can know there, but the mount point's limit
-# still bounds it; a membership climbing past the root (`/../../x` under `/..`) is outside the mount.
-_visible_dirs() {
-  local root=${1%/} mnt=${2%/} member=${3%/} root_up=0 member_up=0 rel
-  while [[ $root == /.. || $root == /../* ]]; do root=${root#/..}; root_up=$((root_up + 1)); done
-  while [[ $member == /.. || $member == /../* ]]; do member=${member#/..}; member_up=$((member_up + 1)); done
-  if (( member_up > root_up )); then return 0; fi
-  if (( member_up < root_up )); then
-    if [[ -z $root ]]; then echo "$mnt"; fi
-    return 0
-  fi
-  [[ $member == "$root" || $member == "$root"/* ]] || return 0
-  rel=${member#"$root"}
-  while :; do
-    echo "$mnt$rel"
-    if [[ -z $rel ]]; then break; fi
-    rel=${rel%/*}
-  done
-}
-
-# _cgroup_dirs <v1-controller|v2>: every directory whose limits bound this process in that hierarchy.
-_cgroup_dirs() {
-  local member root mnt
-  member=$(_membership "$1")
-  [[ -n $member ]] || return 0
-  while IFS=$'\t' read -r root mnt; do
-    _visible_dirs "$root" "$mnt" "$member"
-  done < <(_cgroup_mounts "$1")
+    function strictly_under(q, p) { return index(q, p "/") == 1 }
+    function emit(i, dir,   j) {
+      for (j = 1; j <= n; j++)
+        if (j != i && strictly_under(point[j], point[i]) && (dir == point[j] || strictly_under(dir, point[j]))) return
+      printf "%s%c", dir, 0
+    }
+    {
+      for (sep = 7; sep <= NF && $sep != "-"; sep++) ;
+      n++; id[n] = $1; root[n] = unescape($4); point[n] = unescape($5); sub(/\/+$/, "", point[n])
+      covered[$2 SUBSEP point[n]] = 1
+      fstype = $(sep + 1); chosen[n] = 0
+      if (want == "v2") chosen[n] = (fstype == "cgroup2")
+      else if (fstype == "cgroup") {
+        k = split($(sep + 3), opts, ",")
+        for (i = 1; i <= k; i++) if (opts[i] == want) chosen[n] = 1
+      }
+    }
+    END {
+      split_up(ENVIRON["CGROUP_MEMBER"]); member_up = UP; member_rest = REST
+      for (i = 1; i <= n; i++) {
+        if (!chosen[i] || ((id[i] SUBSEP point[i]) in covered)) continue
+        split_up(root[i])
+        if (member_up > UP) continue
+        if (member_up < UP) { if (REST == "") emit(i, point[i]); continue }
+        if (member_rest != REST && index(member_rest, REST "/") != 1) continue
+        rel = substr(member_rest, length(REST) + 1)
+        while (1) {
+          emit(i, point[i] rel)
+          if (rel == "") break
+          sub(/\/[^\/]*$/, "", rel)
+        }
+      }
+    }' "$CGROUP_MOUNTINFO"
 }
 
 memory_budget_kib() {
   local kib limit dir
   kib=$(awk '/^MemTotal:/ { print $2 }' "$PROC_MEMINFO")
-  while read -r dir; do
+  while IFS= read -r -d '' dir; do
     for f in "$dir/memory.max" "$dir/memory.limit_in_bytes"; do
       [[ -r $f ]] || continue
       limit=$(< "$f")
@@ -117,7 +119,7 @@ memory_budget_kib() {
 cpu_budget() {
   local cpus quota period dir f
   cpus=$(nproc)
-  while read -r dir; do
+  while IFS= read -r -d '' dir; do
     quota='' period=''
     if [[ -r $dir/cpu.max ]]; then
       read -r quota period < "$dir/cpu.max"

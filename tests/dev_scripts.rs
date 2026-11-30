@@ -325,6 +325,20 @@ fn resources_plan_never_exceeds_cpus_or_memory() {
     );
 }
 
+/// `path` as mountinfo writes it: space, tab, newline and backslash as octal escapes, so a
+/// fixture under a TMPDIR holding any of them still reads as one field.
+fn mountinfo_escape(path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            ' ' => "\\040".to_string(),
+            '\t' => "\\011".to_string(),
+            '\n' => "\\012".to_string(),
+            '\\' => "\\134".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 /// The mountinfo of a host with v2 at `{root}` and the v1 memory and `cpu,cpuacct` controllers
 /// under it: no `cpu` alias, as on hosts that mount only the combined directory.
 const HOST_MOUNTS: &str = "30 1 0:26 / {root} rw - cgroup2 cgroup2 rw\n\
@@ -349,7 +363,10 @@ fn plan_under(mountinfo: &str, proc_cgroup: &str, files: &[(&str, &str)]) -> usi
     };
     let mountinfo_file = write(
         "mountinfo",
-        &mountinfo.replace("{root}", root.to_str().expect("utf-8 fixture path")),
+        &mountinfo.replace(
+            "{root}",
+            &mountinfo_escape(root.to_str().expect("utf-8 fixture path")),
+        ),
     );
     let proc_file = write("proc-cgroup", proc_cgroup);
     let meminfo = write("meminfo", "MemTotal:       33554432 kB\n");
@@ -429,8 +446,33 @@ fn resources_plan_maps_membership_through_the_mount_root() {
     assert_eq!(plan_under(subtree, "0::/tenant-other/work\n", &top), 12);
     // A mount covered by a later one on the same mount point is not what that path reads.
     let covered = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
-        31 1 0:26 /other {root} rw - cgroup2 cgroup2 rw\n";
+        31 30 0:26 /other {root} rw - cgroup2 cgroup2 rw\n";
     assert_eq!(plan_under(covered, "0::/tenant/work\n", &top), 12);
+    // A non-cgroup mount stacked on the cgroup mount covers it just the same.
+    let tmpfs = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        31 30 0:50 / {root} rw - tmpfs tmpfs rw\n";
+    assert_eq!(plan_under(tmpfs, "0::/tenant/work\n", &top), 12);
+    // The stack follows parent ids, not row order: after `mount --move` the top mount (30, a
+    // child of 31) can be listed before the one it covers; `/tenant` is what {root} shows.
+    let moved = "30 31 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        31 1 0:26 /other {root} rw - cgroup2 cgroup2 rw\n";
+    let leaf_4g = [("work/memory.max", "4294967296\n")];
+    assert_eq!(plan_under(moved, "0::/tenant/work\n", &leaf_4g), 1);
+    // A mount bound over a directory below the mount point shadows it: {root}/work is `/other`.
+    let shadowed = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        32 30 0:26 /other {root}/work rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(shadowed, "0::/tenant/work\n", &leaf_4g), 12);
+    // Escaped newline and trailing space in a mount point survive every read.
+    let odd = "30 1 0:26 / {root}/nl\\012x rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        plan_under(odd, "0::/a\n", &[("nl\nx/a/memory.max", "4294967296\n")]),
+        1
+    );
+    let trailing = "30 1 0:26 / {root}/sp\\040 rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        plan_under(trailing, "0::/a\n", &[("sp /a/memory.max", "4294967296\n")]),
+        1
+    );
     // A v1 controller mounted from a subtree, and a membership path holding a colon.
     let v1 = "40 1 0:35 /tenant {root}/memory rw - cgroup cgroup rw,memory\n";
     let colon = [("memory/job:build/memory.limit_in_bytes", "5368709120\n")];
