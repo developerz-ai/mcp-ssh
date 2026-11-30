@@ -69,14 +69,20 @@ _cgroup_dirs() {
       }
     }
     function strictly_under(q, p) { return index(q, p "/") == 1 }
+    # Whether mount j sits on mount i: i is on the chain of j'"'"'s parent ids. A mount stacked on
+    # some other, hidden filesystem shows nothing at its point.
+    function mounted_on(j, i,   p, hops) {
+      for (p = parent[j]; p in row && hops++ < n; p = parent[row[p]]) if (p == id[i]) return 1
+      return 0
+    }
     function emit(i, dir,   j) {
       for (j = 1; j <= n; j++)
-        if (j != i && strictly_under(point[j], point[i]) && (dir == point[j] || strictly_under(dir, point[j]))) return
+        if (j != i && strictly_under(point[j], point[i]) && (dir == point[j] || strictly_under(dir, point[j])) && mounted_on(j, i)) return
       printf "%s%c", dir, 0
     }
     {
       for (sep = 7; sep <= NF && $sep != "-"; sep++) ;
-      n++; id[n] = $1; root[n] = unescape($4); point[n] = unescape($5); sub(/\/+$/, "", point[n])
+      n++; id[n] = $1; parent[n] = $2; row[$1] = n; root[n] = unescape($4); point[n] = unescape($5); sub(/\/+$/, "", point[n])
       covered[$2 SUBSEP point[n]] = 1
       fstype = $(sep + 1); chosen[n] = 0
       if (want == "v2") chosen[n] = (fstype == "cgroup2")

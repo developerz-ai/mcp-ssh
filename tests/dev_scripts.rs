@@ -462,6 +462,12 @@ fn resources_plan_maps_membership_through_the_mount_root() {
     let shadowed = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
         32 30 0:26 /other {root}/work rw - cgroup2 cgroup2 rw\n";
     assert_eq!(plan_under(shadowed, "0::/tenant/work\n", &leaf_4g), 12);
+    // A tmpfs on a HIDDEN mount below the point shadows nothing: 40 at {root} is covered by 41,
+    // so 40's child tmpfs at {root}/work is not what that path shows; 41's `/tenant/work` is.
+    let hidden_child = "40 1 0:27 /x {root} rw - cgroup2 cgroup2 rw\n\
+        42 40 0:51 / {root}/work rw - tmpfs tmpfs rw\n\
+        41 40 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(hidden_child, "0::/tenant/work\n", &leaf_4g), 1);
     // Escaped newline and trailing space in a mount point survive every read.
     let odd = "30 1 0:26 / {root}/nl\\012x rw - cgroup2 cgroup2 rw\n";
     assert_eq!(
