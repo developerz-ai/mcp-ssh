@@ -325,23 +325,63 @@ fn resources_plan_never_exceeds_cpus_or_memory() {
     );
 }
 
-/// A cgroup fixture (v1 memory + cpu, plus v2 `memory.max`/`cpu.max`) the planner is
-/// pointed at with CGROUP_ROOT/CGROUP_PROC; returns what `plan_jobs 2.5` prints.
-fn plan_under(proc_cgroup: &str, files: &[(&str, &str)]) -> usize {
+/// `path` as mountinfo writes it: space, tab, newline and backslash as octal escapes, so a
+/// fixture under a TMPDIR holding any of them still reads as one field.
+fn mountinfo_escape(path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            ' ' => "\\040".to_string(),
+            '\t' => "\\011".to_string(),
+            '\n' => "\\012".to_string(),
+            '\\' => "\\134".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// The mountinfo of a host with v2 at `{root}` and the v1 memory and `cpu,cpuacct` controllers
+/// under it: no `cpu` alias, as on hosts that mount only the combined directory.
+const HOST_MOUNTS: &str = "30 1 0:26 / {root} rw - cgroup2 cgroup2 rw\n\
+    40 1 0:35 / {root}/memory rw - cgroup cgroup rw,memory\n\
+    38 1 0:33 / {root}/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n";
+
+/// A fixed machine of 12 CPUs and 32 GiB under a cgroup fixture: `mountinfo` (`{root}` stands for
+/// the fixture directory), `proc_cgroup` for /proc/self/cgroup, and `(path, body)` files under the
+/// fixture. Returns what `plan_jobs 2.5` prints, independent of the runner it runs on.
+fn plan_under(mountinfo: &str, proc_cgroup: &str, files: &[(&str, &str)]) -> usize {
     let temp = tempfile::tempdir().expect("fixture dir");
+    let root = temp.path().join("cgroup");
     for (path, body) in files {
-        let file = temp.path().join(path);
+        let file = root.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, body).unwrap();
     }
-    let proc_file = temp.path().join("proc-cgroup");
-    fs::write(&proc_file, proc_cgroup).unwrap();
+    let write = |name: &str, body: &str| {
+        let file = temp.path().join(name);
+        fs::write(&file, body).unwrap();
+        file
+    };
+    let mountinfo_file = write(
+        "mountinfo",
+        &mountinfo.replace(
+            "{root}",
+            &mountinfo_escape(root.to_str().expect("utf-8 fixture path")),
+        ),
+    );
+    let proc_file = write("proc-cgroup", proc_cgroup);
+    let meminfo = write("meminfo", "MemTotal:       33554432 kB\n");
+    let stub = temp.path().join("stub");
+    fs::create_dir_all(&stub).unwrap();
+    fs::write(stub.join("nproc"), "#!/bin/sh\necho 12\n").unwrap();
+    fs::set_permissions(stub.join("nproc"), fs::Permissions::from_mode(0o755)).unwrap();
     let out = Command::new("/bin/bash")
         .arg("-c")
         .arg(". bin/resources.sh && plan_jobs 2.5")
         .current_dir(REPO_ROOT)
-        .env("CGROUP_ROOT", temp.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+        .env("CGROUP_MOUNTINFO", &mountinfo_file)
         .env("CGROUP_PROC", &proc_file)
+        .env("PROC_MEMINFO", &meminfo)
         .output()
         .expect("run plan_jobs");
     assert!(
@@ -357,29 +397,100 @@ fn plan_under(proc_cgroup: &str, files: &[(&str, &str)]) -> usize {
 
 #[test]
 fn resources_plan_follows_the_cgroup_limits_of_the_process() {
-    let cpus = std::thread::available_parallelism().unwrap().get();
+    // Unlimited, the fixed machine plans min(12 cpus, 32 GiB / 2.5) = 12.
+    assert_eq!(plan_under(HOST_MOUNTS, "0::/a\n", &[]), 12);
     // v1: the controller's membership names /job; its 5 GiB beats an unlimited root -> 2 jobs.
     let v1 = [
         ("memory/job/memory.limit_in_bytes", "5368709120\n"),
         ("memory/memory.limit_in_bytes", "9223372036854771712\n"),
     ];
-    assert_eq!(plan_under("5:memory:/job\n", &v1), 2.min(cpus));
+    assert_eq!(plan_under(HOST_MOUNTS, "5:memory:/job\n", &v1), 2);
     // v2: a tighter ancestor (4 GiB on /a) beats a looser leaf (8 GiB on /a/b) -> 1 job.
     let v2 = [
         ("a/b/memory.max", "8589934592\n"),
         ("a/memory.max", "4294967296\n"),
     ];
-    assert_eq!(plan_under("0::/a/b\n", &v2), 1);
-    // A CPU quota of 2 cores caps the plan whatever the memory (v2 cpu.max, then v1 cfs quota).
-    assert_eq!(
-        plan_under("0::/a\n", &[("a/cpu.max", "200000 100000\n")]),
-        2.min(cpus)
-    );
+    assert_eq!(plan_under(HOST_MOUNTS, "0::/a/b\n", &v2), 1);
+    // A v2 CPU quota of 2 cores caps 12 CPUs whatever the memory.
+    let quota = [("a/cpu.max", "200000 100000\n")];
+    assert_eq!(plan_under(HOST_MOUNTS, "0::/a\n", &quota), 2);
+    // A v1 CPU quota at /job, the controller mounted only at cpu,cpuacct -> 2 jobs.
     let cfs = [
-        ("cpu/job/cpu.cfs_quota_us", "100000\n"),
-        ("cpu/job/cpu.cfs_period_us", "100000\n"),
+        ("cpu,cpuacct/job/cpu.cfs_quota_us", "200000\n"),
+        ("cpu,cpuacct/job/cpu.cfs_period_us", "100000\n"),
     ];
-    assert_eq!(plan_under("4:cpu,cpuacct:/job\n", &cfs), 1);
+    assert_eq!(plan_under(HOST_MOUNTS, "4:cpu,cpuacct:/job\n", &cfs), 2);
+}
+
+#[test]
+fn resources_plan_maps_membership_through_the_mount_root() {
+    // The container sees `/tenant` mounted at {root}: its cgroup `/tenant/work` is {root}/work.
+    let subtree = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n";
+    let leaf = [("work/memory.max", "4294967296\n")];
+    assert_eq!(plan_under(subtree, "0::/tenant/work\n", &leaf), 1);
+    let leaf_quota = [("work/cpu.max", "200000 100000\n")];
+    assert_eq!(plan_under(subtree, "0::/tenant/work\n", &leaf_quota), 2);
+    // The mount point is `/tenant` itself, an ancestor: its tighter limit wins over the leaf's.
+    let ancestor = [
+        ("work/memory.max", "17179869184\n"),
+        ("memory.max", "4294967296\n"),
+    ];
+    assert_eq!(plan_under(subtree, "0::/tenant/work\n", &ancestor), 1);
+    // A private cgroup namespace (`0::/`) under a mount rooted at `/..`: the mount point's limit
+    // bounds the process; a membership climbing past that root is outside the mount.
+    let above = "30 1 0:26 /.. {root} rw - cgroup2 cgroup2 rw\n";
+    let top = [("memory.max", "4294967296\n")];
+    assert_eq!(plan_under(above, "0::/\n", &top), 1);
+    assert_eq!(plan_under(above, "0::/../../other\n", &top), 12);
+    // A root that is only a string prefix of the membership does not contain it.
+    assert_eq!(plan_under(subtree, "0::/tenant-other/work\n", &top), 12);
+    // A mount covered by a later one on the same mount point is not what that path reads.
+    let covered = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        31 30 0:26 /other {root} rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(covered, "0::/tenant/work\n", &top), 12);
+    // A non-cgroup mount stacked on the cgroup mount covers it just the same.
+    let tmpfs = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        31 30 0:50 / {root} rw - tmpfs tmpfs rw\n";
+    assert_eq!(plan_under(tmpfs, "0::/tenant/work\n", &top), 12);
+    // The stack follows parent ids, not row order: after `mount --move` the top mount (30, a
+    // child of 31) can be listed before the one it covers; `/tenant` is what {root} shows.
+    let moved = "30 31 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        31 1 0:26 /other {root} rw - cgroup2 cgroup2 rw\n";
+    let leaf_4g = [("work/memory.max", "4294967296\n")];
+    assert_eq!(plan_under(moved, "0::/tenant/work\n", &leaf_4g), 1);
+    // A mount bound over a directory below the mount point shadows it: {root}/work is `/other`.
+    let shadowed = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        32 30 0:26 /other {root}/work rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(shadowed, "0::/tenant/work\n", &leaf_4g), 12);
+    // A tmpfs on a HIDDEN mount below the point shadows nothing: 40 at {root} is covered by 41,
+    // so 40's child tmpfs at {root}/work is not what that path shows; 41's `/tenant/work` is.
+    let hidden_child = "40 1 0:27 /x {root} rw - cgroup2 cgroup2 rw\n\
+        42 40 0:51 / {root}/work rw - tmpfs tmpfs rw\n\
+        41 40 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(hidden_child, "0::/tenant/work\n", &leaf_4g), 1);
+    // A bind over the limit file itself is another file: {root}/work/memory.max is /other's.
+    let file_bind = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        33 30 0:26 /other/memory.max {root}/work/memory.max rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(file_bind, "0::/tenant/work\n", &leaf_4g), 12);
+    // Escaped newline and trailing space in a mount point survive every read.
+    let odd = "30 1 0:26 / {root}/nl\\012x rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        plan_under(odd, "0::/a\n", &[("nl\nx/a/memory.max", "4294967296\n")]),
+        1
+    );
+    let trailing = "30 1 0:26 / {root}/sp\\040 rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        plan_under(trailing, "0::/a\n", &[("sp /a/memory.max", "4294967296\n")]),
+        1
+    );
+    // A v1 controller mounted from a subtree, and a membership path holding a colon.
+    let v1 = "40 1 0:35 /tenant {root}/memory rw - cgroup cgroup rw,memory\n";
+    let colon = [("memory/job:build/memory.limit_in_bytes", "5368709120\n")];
+    assert_eq!(plan_under(v1, "5:memory:/tenant/job:build\n", &colon), 2);
+    // A mount point with a mountinfo octal escape (`\\040` is a space).
+    let spaced = "30 1 0:26 / {root}/with\\040space rw - cgroup2 cgroup2 rw\n";
+    let limit = [("with space/a/memory.max", "4294967296\n")];
+    assert_eq!(plan_under(spaced, "0::/a\n", &limit), 1);
 }
 
 fn assert_status(output: &Output, expected: i32) {
