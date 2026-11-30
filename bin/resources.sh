@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Parallelism planned from CPU AND memory, cgroup-aware. Source it.
 #
 #   plan_jobs <gib-per-job>   prints min(cpus, floor(memory GiB / gib-per-job)), at least 1

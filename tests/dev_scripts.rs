@@ -74,7 +74,7 @@ impl Sandbox {
         let foreign = temp.path().join("foreign");
         let stub_dir = temp.path().join("stub-bin");
         let cargo_log = temp.path().join("cargo-calls.log");
-        fs::create_dir_all(repo.join("bin/lib")).expect("create sandbox bin/lib/");
+        fs::create_dir_all(repo.join("bin")).expect("create sandbox bin/");
         fs::create_dir_all(&foreign).expect("create foreign CWD dir");
         fs::create_dir_all(&stub_dir).expect("create stub PATH dir");
         // Isolate tool selection completely, including from installed rustup proxies.
@@ -92,10 +92,10 @@ impl Sandbox {
                 .expect("make sandbox script executable");
         }
         fs::copy(
-            Path::new(REPO_ROOT).join("bin/lib/resources.sh"),
-            repo.join("bin/lib/resources.sh"),
+            Path::new(REPO_ROOT).join("bin/resources.sh"),
+            repo.join("bin/resources.sh"),
         )
-        .expect("copy bin/lib/resources.sh into sandbox");
+        .expect("copy bin/resources.sh into sandbox");
         fs::copy(
             Path::new(REPO_ROOT).join(".env.example"),
             repo.join(".env.example"),
@@ -303,7 +303,7 @@ fn resources_plan_never_exceeds_cpus_or_memory() {
     let plan = |gib: &str| -> usize {
         let out = Command::new("/bin/bash")
             .arg("-c")
-            .arg(format!(". bin/lib/resources.sh && plan_jobs {gib}"))
+            .arg(format!(". bin/resources.sh && plan_jobs {gib}"))
             .current_dir(REPO_ROOT)
             .output()
             .expect("run plan_jobs");
