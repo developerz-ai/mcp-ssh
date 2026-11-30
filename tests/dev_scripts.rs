@@ -468,6 +468,10 @@ fn resources_plan_maps_membership_through_the_mount_root() {
         42 40 0:51 / {root}/work rw - tmpfs tmpfs rw\n\
         41 40 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n";
     assert_eq!(plan_under(hidden_child, "0::/tenant/work\n", &leaf_4g), 1);
+    // A bind over the limit file itself is another file: {root}/work/memory.max is /other's.
+    let file_bind = "30 1 0:26 /tenant {root} rw - cgroup2 cgroup2 rw\n\
+        33 30 0:26 /other/memory.max {root}/work/memory.max rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(plan_under(file_bind, "0::/tenant/work\n", &leaf_4g), 12);
     // Escaped newline and trailing space in a mount point survive every read.
     let odd = "30 1 0:26 / {root}/nl\\012x rw - cgroup2 cgroup2 rw\n";
     assert_eq!(

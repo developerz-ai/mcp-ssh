@@ -32,8 +32,8 @@ _membership() {
   fi
 }
 
-# _cgroup_dirs <v1-controller|v2>: NUL-terminated, every directory whose limits bound this process
-# in that hierarchy, deepest first. Read from /proc/self/mountinfo
+# _cgroup_dirs <v1-controller|v2> <limit file>...: NUL-terminated, every directory whose limits
+# bound this process in that hierarchy, deepest first. Read from /proc/self/mountinfo
 # (`<id> <parent> <dev> <root> <mount point> <opts> [tags] - <fstype> <src> <super opts>`), with
 # octal escapes (`\040`, `\012`) decoded and every byte of a path kept:
 # - membership and mount root are both paths from the cgroup namespace root, so `/tenant/job` under
@@ -43,12 +43,14 @@ _membership() {
 #   know there, but the mount point's limit still bounds it; a membership climbing past the root
 #   (`/../../x` under `/..`) is outside the mount;
 # - a mount covered by a child mounted on the same mount point (the kernel's stack, whatever the
-#   row order) is not what that path reads, nor is a directory another mount sits on or above.
+#   row order) is not what that path reads, nor is a directory (or one of its limit files) that a
+#   mount stacked on this cgroup mount sits on or above.
 _cgroup_dirs() {
-  local member
-  member=$(_membership "$1")
+  local want=$1 member
+  shift
+  member=$(_membership "$want")
   [[ -n $member && -r $CGROUP_MOUNTINFO ]] || return 0
-  CGROUP_MEMBER=$member awk -v want="$1" '
+  CGROUP_MEMBER=$member awk -v want="$want" -v files="$*" '
     function unescape(s,   out, i) {
       out = ""
       for (i = 1; i <= length(s); i++) {
@@ -75,9 +77,16 @@ _cgroup_dirs() {
       for (p = parent[j]; p in row && hops++ < n; p = parent[row[p]]) if (p == id[i]) return 1
       return 0
     }
-    function emit(i, dir,   j) {
-      for (j = 1; j <= n; j++)
-        if (j != i && strictly_under(point[j], point[i]) && (dir == point[j] || strictly_under(dir, point[j])) && mounted_on(j, i)) return
+    function hides(j, i, path) {
+      return strictly_under(point[j], point[i]) && (path == point[j] || strictly_under(path, point[j])) && mounted_on(j, i)
+    }
+    function emit(i, dir,   j, f, k) {
+      k = split(files, file, " ")
+      for (j = 1; j <= n; j++) {
+        if (j == i) continue
+        if (hides(j, i, dir)) return
+        for (f = 1; f <= k; f++) if (hides(j, i, dir "/" file[f])) return
+      }
       printf "%s%c", dir, 0
     }
     {
@@ -118,7 +127,7 @@ memory_budget_kib() {
       limit=$(< "$f")
       if [[ $limit =~ ^[0-9]+$ ]] && (( limit / 1024 < kib )); then kib=$((limit / 1024)); fi
     done
-  done < <(_cgroup_dirs v2; _cgroup_dirs memory)
+  done < <(_cgroup_dirs v2 memory.max; _cgroup_dirs memory memory.limit_in_bytes)
   echo "$kib"
 }
 
@@ -137,7 +146,7 @@ cpu_budget() {
       (( f < 1 )) && f=1
       (( f < cpus )) && cpus=$f
     fi
-  done < <(_cgroup_dirs v2; _cgroup_dirs cpu)
+  done < <(_cgroup_dirs v2 cpu.max; _cgroup_dirs cpu cpu.cfs_quota_us cpu.cfs_period_us)
   echo "$cpus"
 }
 
