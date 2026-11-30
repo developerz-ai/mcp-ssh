@@ -3,6 +3,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# Bound cargo's compile and libtest's threads by CPU AND memory, cgroup-aware
+# (bin/lib/resources.sh): an unbounded gate grabs every core and ~9 GiB at p99.
+# An explicit CARGO_BUILD_JOBS / RUST_TEST_THREADS wins.
+# shellcheck source=bin/lib/resources.sh
+. bin/lib/resources.sh
+jobs=$(plan_jobs 2.5)
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$jobs}"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$jobs}"
+echo "bin/check: CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS RUST_TEST_THREADS=$RUST_TEST_THREADS (min(cpus, memory/2.5 GiB))" >&2
+
 # A rustup proxy on PATH does not prove the selected component is installed.
 require_tool() {
   if ! "$@" >/dev/null 2>&1; then

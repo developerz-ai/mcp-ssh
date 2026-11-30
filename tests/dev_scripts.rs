@@ -48,6 +48,7 @@ case "$*" in
     ;;
   *)
     echo "$*" >> "$CHECK_LOG"
+    echo "$CARGO_BUILD_JOBS $RUST_TEST_THREADS" >> "$CHECK_LOG.jobs"
     [ "$1" != "${BAD_CHECK:-}" ] || exit "${CHECK_STATUS:-1}"
     ;;
 esac
@@ -73,11 +74,13 @@ impl Sandbox {
         let foreign = temp.path().join("foreign");
         let stub_dir = temp.path().join("stub-bin");
         let cargo_log = temp.path().join("cargo-calls.log");
-        fs::create_dir_all(repo.join("bin")).expect("create sandbox bin/");
+        fs::create_dir_all(repo.join("bin/lib")).expect("create sandbox bin/lib/");
         fs::create_dir_all(&foreign).expect("create foreign CWD dir");
         fs::create_dir_all(&stub_dir).expect("create stub PATH dir");
         // Isolate tool selection completely, including from installed rustup proxies.
-        for name in ["bash", "dirname", "cp", "chmod", "cat", "rm", "ps", "pgrep"] {
+        for name in [
+            "bash", "dirname", "cp", "chmod", "cat", "rm", "ps", "pgrep", "awk", "nproc", "sed",
+        ] {
             std::os::unix::fs::symlink(format!("/usr/bin/{name}"), stub_dir.join(name))
                 .expect("link sandbox utility");
         }
@@ -88,6 +91,11 @@ impl Sandbox {
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))
                 .expect("make sandbox script executable");
         }
+        fs::copy(
+            Path::new(REPO_ROOT).join("bin/lib/resources.sh"),
+            repo.join("bin/lib/resources.sh"),
+        )
+        .expect("copy bin/lib/resources.sh into sandbox");
         fs::copy(
             Path::new(REPO_ROOT).join(".env.example"),
             repo.join(".env.example"),
@@ -256,6 +264,64 @@ fn check_runs_the_gate_from_the_repo_root() {
     assert_eq!(
         fs::read_to_string(&sandbox.probe_log).unwrap(),
         "--version\nrustc\nfmt --version\nclippy --version\n"
+    );
+}
+
+#[test]
+fn check_bounds_cargo_and_libtest_by_cpu_and_memory() {
+    let cpus: usize = std::thread::available_parallelism().unwrap().get();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run("check");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let jobs = fs::read_to_string(format!("{}.jobs", sandbox.check_log.display())).unwrap();
+    for line in jobs.lines() {
+        let (build, test) = line.split_once(' ').expect("two numbers per cargo call");
+        let (build, test): (usize, usize) = (build.parse().unwrap(), test.parse().unwrap());
+        assert!(
+            (1..=cpus).contains(&build),
+            "CARGO_BUILD_JOBS={build} outside 1..={cpus}"
+        );
+        assert_eq!(build, test, "libtest and cargo share one plan");
+    }
+    // An explicit value wins over the plan.
+    let pinned = Sandbox::new();
+    let output = pinned.run_path(
+        "bin/check",
+        &[("CARGO_BUILD_JOBS", "1"), ("RUST_TEST_THREADS", "1")],
+    );
+    assert!(output.status.success());
+    let jobs = fs::read_to_string(format!("{}.jobs", pinned.check_log.display())).unwrap();
+    assert!(jobs.lines().all(|l| l == "1 1"), "{jobs}");
+}
+
+#[test]
+fn resources_plan_never_exceeds_cpus_or_memory() {
+    let plan = |gib: &str| -> usize {
+        let out = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(". bin/lib/resources.sh && plan_jobs {gib}"))
+            .current_dir(REPO_ROOT)
+            .output()
+            .expect("run plan_jobs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("a number")
+    };
+    // A job larger than all of memory still gets one slot; a free job gets every CPU.
+    assert_eq!(plan("1000000"), 1);
+    assert_eq!(
+        plan("0.000001"),
+        std::thread::available_parallelism().unwrap().get()
     );
 }
 
