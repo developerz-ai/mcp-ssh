@@ -48,6 +48,7 @@ case "$*" in
     ;;
   *)
     echo "$*" >> "$CHECK_LOG"
+    echo "$CARGO_BUILD_JOBS $RUST_TEST_THREADS" >> "$CHECK_LOG.jobs"
     [ "$1" != "${BAD_CHECK:-}" ] || exit "${CHECK_STATUS:-1}"
     ;;
 esac
@@ -77,7 +78,9 @@ impl Sandbox {
         fs::create_dir_all(&foreign).expect("create foreign CWD dir");
         fs::create_dir_all(&stub_dir).expect("create stub PATH dir");
         // Isolate tool selection completely, including from installed rustup proxies.
-        for name in ["bash", "dirname", "cp", "chmod", "cat", "rm", "ps", "pgrep"] {
+        for name in [
+            "bash", "dirname", "cp", "chmod", "cat", "rm", "ps", "pgrep", "awk", "nproc", "sed",
+        ] {
             std::os::unix::fs::symlink(format!("/usr/bin/{name}"), stub_dir.join(name))
                 .expect("link sandbox utility");
         }
@@ -88,6 +91,11 @@ impl Sandbox {
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))
                 .expect("make sandbox script executable");
         }
+        fs::copy(
+            Path::new(REPO_ROOT).join("bin/resources.sh"),
+            repo.join("bin/resources.sh"),
+        )
+        .expect("copy bin/resources.sh into sandbox");
         fs::copy(
             Path::new(REPO_ROOT).join(".env.example"),
             repo.join(".env.example"),
@@ -257,6 +265,121 @@ fn check_runs_the_gate_from_the_repo_root() {
         fs::read_to_string(&sandbox.probe_log).unwrap(),
         "--version\nrustc\nfmt --version\nclippy --version\n"
     );
+}
+
+#[test]
+fn check_bounds_cargo_and_libtest_by_cpu_and_memory() {
+    let cpus: usize = std::thread::available_parallelism().unwrap().get();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run("check");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let jobs = fs::read_to_string(format!("{}.jobs", sandbox.check_log.display())).unwrap();
+    for line in jobs.lines() {
+        let (build, test) = line.split_once(' ').expect("two numbers per cargo call");
+        let (build, test): (usize, usize) = (build.parse().unwrap(), test.parse().unwrap());
+        assert!(
+            (1..=cpus).contains(&build),
+            "CARGO_BUILD_JOBS={build} outside 1..={cpus}"
+        );
+        assert_eq!(build, test, "libtest and cargo share one plan");
+    }
+    // An explicit value wins over the plan.
+    let pinned = Sandbox::new();
+    let output = pinned.run_path(
+        "bin/check",
+        &[("CARGO_BUILD_JOBS", "1"), ("RUST_TEST_THREADS", "1")],
+    );
+    assert!(output.status.success());
+    let jobs = fs::read_to_string(format!("{}.jobs", pinned.check_log.display())).unwrap();
+    assert!(jobs.lines().all(|l| l == "1 1"), "{jobs}");
+}
+
+#[test]
+fn resources_plan_never_exceeds_cpus_or_memory() {
+    let plan = |gib: &str| -> usize {
+        let out = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(". bin/resources.sh && plan_jobs {gib}"))
+            .current_dir(REPO_ROOT)
+            .output()
+            .expect("run plan_jobs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("a number")
+    };
+    // A job larger than all of memory still gets one slot; a free job gets every CPU.
+    assert_eq!(plan("1000000"), 1);
+    assert_eq!(
+        plan("0.000001"),
+        std::thread::available_parallelism().unwrap().get()
+    );
+}
+
+/// A cgroup fixture (v1 memory + cpu, plus v2 `memory.max`/`cpu.max`) the planner is
+/// pointed at with CGROUP_ROOT/CGROUP_PROC; returns what `plan_jobs 2.5` prints.
+fn plan_under(proc_cgroup: &str, files: &[(&str, &str)]) -> usize {
+    let temp = tempfile::tempdir().expect("fixture dir");
+    for (path, body) in files {
+        let file = temp.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, body).unwrap();
+    }
+    let proc_file = temp.path().join("proc-cgroup");
+    fs::write(&proc_file, proc_cgroup).unwrap();
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(". bin/resources.sh && plan_jobs 2.5")
+        .current_dir(REPO_ROOT)
+        .env("CGROUP_ROOT", temp.path())
+        .env("CGROUP_PROC", &proc_file)
+        .output()
+        .expect("run plan_jobs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+#[test]
+fn resources_plan_follows_the_cgroup_limits_of_the_process() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    // v1: the controller's membership names /job; its 5 GiB beats an unlimited root -> 2 jobs.
+    let v1 = [
+        ("memory/job/memory.limit_in_bytes", "5368709120\n"),
+        ("memory/memory.limit_in_bytes", "9223372036854771712\n"),
+    ];
+    assert_eq!(plan_under("5:memory:/job\n", &v1), 2.min(cpus));
+    // v2: a tighter ancestor (4 GiB on /a) beats a looser leaf (8 GiB on /a/b) -> 1 job.
+    let v2 = [
+        ("a/b/memory.max", "8589934592\n"),
+        ("a/memory.max", "4294967296\n"),
+    ];
+    assert_eq!(plan_under("0::/a/b\n", &v2), 1);
+    // A CPU quota of 2 cores caps the plan whatever the memory (v2 cpu.max, then v1 cfs quota).
+    assert_eq!(
+        plan_under("0::/a\n", &[("a/cpu.max", "200000 100000\n")]),
+        2.min(cpus)
+    );
+    let cfs = [
+        ("cpu/job/cpu.cfs_quota_us", "100000\n"),
+        ("cpu/job/cpu.cfs_period_us", "100000\n"),
+    ];
+    assert_eq!(plan_under("4:cpu,cpuacct:/job\n", &cfs), 1);
 }
 
 fn assert_status(output: &Output, expected: i32) {
