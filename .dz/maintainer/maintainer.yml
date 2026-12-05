@@ -140,10 +140,8 @@ release:
 
 escalate:
   always: [hostile_tone, direct_mention]
-  # `breaking_change`: a human decides a change to the tool surface, CLI, config, auth flow or DB
-  # schema that a running install must react to. Security, license and CLA are the platform's
-  # hardcoded asks, which this list cannot remove.
-  ask_before_acting: [breaking_change]
+  # Owner ruling 2026-12-05: no category asks a human; the platform's hardcoded asks (security, license, CLA) stay.
+  ask_before_acting: []
 
 # The checkups nothing else triggers. All weekly lanes run Monday (owner, 2026-11-26), hours offset from the fleet.
 schedules:
