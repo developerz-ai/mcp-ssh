@@ -276,7 +276,12 @@ impl JobRepo {
 
 /// Page a saved output tail (bounded at write time) the same newest-first way the
 /// live log is polled, so a finished job whose log was reaped pages consistently.
-pub(super) fn page_from_tail(tail: &str, cursor: Option<u64>, limit: usize) -> TailPage {
+/// An unexpected paging failure is returned, not turned into an empty page.
+pub(super) fn page_from_tail(
+    tail: &str,
+    cursor: Option<u64>,
+    limit: usize,
+) -> std::io::Result<TailPage> {
     log::tail_of_text(tail, cursor, TailBudget::page(limit))
 }
 

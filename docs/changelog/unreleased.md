@@ -12,3 +12,11 @@
 - **The transitive `url` dependency is bumped to 2.5.9.** This clears
   RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on nested `blob:` URLs.
   No audit gate or advisory handling was changed.
+- **Saved job-log paging no longer hides failures as empty output.** Polling a
+  finished job whose live log was trimmed or reaped now reports an unexpected
+  saved-tail paging error instead of returning an empty page, so a failed retrieval
+  is distinguishable from genuinely empty output.
+- **The locked `serde_json` dependency is bumped to 1.0.157.** This clears
+  RUSTSEC-2026-0649 (RawValue deserialized from Map skips JSON validation) and
+  RUSTSEC-2026-0650 (nested RawValue stack overflow). No audit gate or advisory
+  handling was changed.
