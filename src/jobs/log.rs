@@ -84,11 +84,21 @@ pub async fn read_tail(path: &Path, end: Option<u64>, budget: TailBudget) -> io:
     .map_err(io::Error::other)?
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SAVED_TAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The newest-first page of an in-memory text (a finished job's saved tail), with
-/// the same cursor semantics as [`read_tail`].
-pub fn tail_of_text(text: &str, end: Option<u64>, budget: TailBudget) -> TailPage {
+/// the same cursor semantics as [`read_tail`]. An unexpected read or paging failure
+/// is returned as an error, never disguised as an empty page.
+pub fn tail_of_text(text: &str, end: Option<u64>, budget: TailBudget) -> io::Result<TailPage> {
     let bytes = text.as_bytes();
     let read = |buf: &mut [u8], offset: u64| {
+        #[cfg(test)]
+        if FAIL_SAVED_TAIL_READ.with(|flag| flag.get()) {
+            return Err(io::Error::other("injected tail read failure"));
+        }
         let start = usize::try_from(offset).map_err(io::Error::other)?;
         let src = bytes
             .get(start..start + buf.len())
@@ -96,12 +106,7 @@ pub fn tail_of_text(text: &str, end: Option<u64>, budget: TailBudget) -> TailPag
         buf.copy_from_slice(src);
         Ok(())
     };
-    // An in-memory read past the length is the only failure, and `tail_of` never
-    // asks for one — so this is an empty page only on a bug, never a panic.
-    tail_of(bytes.len() as u64, end, budget, read).unwrap_or(TailPage {
-        lines: Vec::new(),
-        older: None,
-    })
+    tail_of(bytes.len() as u64, end, budget, read)
 }
 
 /// The last `budget.lines` lines of a log (within `budget.bytes`), newline-joined

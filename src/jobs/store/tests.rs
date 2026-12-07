@@ -480,9 +480,9 @@ fn state_columns_round_trip_and_anomalies_read_as_failed() {
 #[test]
 fn page_from_tail_serves_the_newest_lines_first() {
     let tail: String = (1..=10).map(|i| format!("line{i}\n")).collect();
-    let page = page_from_tail(&tail, None, 3);
+    let page = page_from_tail(&tail, None, 3).unwrap();
     assert_eq!(page.lines, ["line8", "line9", "line10"], "newest window");
     assert!(page.older.is_some(), "older lines remain");
-    let empty = page_from_tail("", None, 3);
+    let empty = page_from_tail("", None, 3).unwrap();
     assert!(empty.lines.is_empty() && empty.older.is_none());
 }

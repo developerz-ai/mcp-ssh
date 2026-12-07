@@ -52,7 +52,7 @@ impl JobStore {
             Ok(page) => page,
             // Trimmed away or reaped: serve the tail saved in the row.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                store::page_from_tail(&row.tail, cursor, budget.lines)
+                store::page_from_tail(&row.tail, cursor, budget.lines).map_err(JobError::Log)?
             }
             Err(error) => return Err(JobError::Log(error)),
         };
