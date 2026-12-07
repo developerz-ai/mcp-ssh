@@ -65,9 +65,9 @@ fn an_empty_page_and_a_read_failure_are_distinguishable() {
         "a valid empty page"
     );
 
-    let failed = tail_of(8, None, TailBudget::page(5), |_buf, _offset| {
-        Err(std::io::Error::other("injected tail read failure"))
-    });
+    FAIL_SAVED_TAIL_READ.with(|flag| flag.set(true));
+    let failed = tail_of_text("saved output", None, TailBudget::page(5));
+    FAIL_SAVED_TAIL_READ.with(|flag| flag.set(false));
     assert_eq!(
         failed.unwrap_err().to_string(),
         "injected tail read failure",
