@@ -1,7 +1,7 @@
 use super::*;
 
 fn page(text: &str, end: Option<u64>, limit: usize) -> TailPage {
-    tail_of_text(text, end, TailBudget::page(limit))
+    tail_of_text(text, end, TailBudget::page(limit)).unwrap()
 }
 
 #[test]
@@ -51,6 +51,27 @@ fn edge_shapes() {
         page("a\nb\nc\n", None, 0).lines,
         ["c"],
         "limit 0 is one line"
+    );
+}
+
+/// A genuine empty page and an unexpected paging failure must not look the same.
+/// `tail_of_text` forwards the shared primitive's `Err`; inject a failing reader
+/// there to exercise the failure path in-memory reads do not naturally hit.
+#[test]
+fn an_empty_page_and_a_read_failure_are_distinguishable() {
+    let empty = tail_of_text("", None, TailBudget::page(5)).unwrap();
+    assert!(
+        empty.lines.is_empty() && empty.older.is_none(),
+        "a valid empty page"
+    );
+
+    let failed = tail_of(8, None, TailBudget::page(5), |_buf, _offset| {
+        Err(std::io::Error::other("injected tail read failure"))
+    });
+    assert_eq!(
+        failed.unwrap_err().to_string(),
+        "injected tail read failure",
+        "a failed read is an error, not an empty page"
     );
 }
 
