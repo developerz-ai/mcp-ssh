@@ -223,6 +223,33 @@ jobs:
           path: target/debian/*.deb
           if-no-files-found: error
 
+  # One check over `image` and `deb`, for the ruleset to require: they cannot be required
+  # themselves. Built, they report as `image (amd64, …)`; skipped on a docs-only PR, as plain
+  # `image`, so either name would leave some PR waiting forever. Runs whatever they did, and
+  # passes a skip only when `changes` ordered it. tests/builds_check.rs runs the script.
+  builds:
+    needs: [changes, image, deb]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.changes.outputs.build }}
+          IMAGE: ${{ needs.image.result }}
+          DEB: ${{ needs.deb.result }}
+        run: |
+          echo "changes: $CHANGES (build=$BUILD), image: $IMAGE, deb: $DEB"
+          [ "$CHANGES" = success ] || { echo "::error::changes: $CHANGES"; exit 1; }
+          failed=0
+          for job in "image $IMAGE" "deb $DEB"; do
+            case "${job#* }/$BUILD" in
+              success/* | skipped/false) ;;
+              *) echo "::error::$job"; failed=1 ;;
+            esac
+          done
+          exit "$failed"
+
   release:
     needs: [version, fmt, check, audit, shellcheck, deb, image]
     if: startsWith(github.ref, 'refs/tags/v')
