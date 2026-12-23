@@ -248,8 +248,8 @@ fn no_tracked_file_carries_internal_infrastructure() {
             continue; // a submodule entry, not a file
         }
         // A tracked file deleted from the working tree mid-edit (`rm`, not yet
-        // staged) is skipped, so the pre-commit gate doesn't fail every commit
-        // until the deletion is staged; any other read error is a failure.
+        // staged) is skipped, so `bin/check` doesn't fail until the
+        // deletion is staged; any other read error is a failure.
         let bytes = match std::fs::read(&full) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,

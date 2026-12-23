@@ -17,18 +17,15 @@ else
   echo "seeded .env from .env.example (mode 600) — edit MCP_SSH_USER/MCP_SSH_PASS before serving"
 fi
 
-# One pre-commit gate: .githooks/pre-commit runs bin/check.
-git config core.hooksPath .githooks
-
 cargo build --locked
 
 cat <<'MSG'
 
-Build complete. Pre-commit hook active (.githooks/pre-commit → bin/check).
+Build complete.
 
 Next steps:
   bin/dev                # run the server locally (state in .local/)
   bin/stop               # stop it
-  bin/check              # run the fmt/clippy/test gate
+  bin/check              # run the fmt/clippy/test gate (before a pull request)
   bin/e2e                # boot the real binary and drive it over HTTP
 MSG
