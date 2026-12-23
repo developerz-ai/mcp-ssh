@@ -1,7 +1,9 @@
-target/
-.git/
-.github/
-docs/
-.claude/
-*.deb
-.env
+# Allowlist: exactly what `cargo build --release` reads. Anything else in the context (tests, docs,
+# prose) would bust the Dockerfile's `COPY . .` and recompile the binary for a change it cannot see.
+# A new file the build needs fails the PR's `image` job loudly.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!src/
+**/.env*
