@@ -25,7 +25,7 @@ Rust 2024 + Cargo, toolchain pinned in `rust-toolchain.toml`. The gate is `bin/c
 
 ## Gates that matter
 
-- Required by the `main-protection` ruleset: `fmt` and `check`. `audit` (cargo audit) and `shellcheck` also run in `ci.yml`; a red one is a finding even though it does not block.
+- Required by the `main-protection` ruleset: `fmt`, `check`, `audit` (cargo audit) and `builds` (`image` and `deb` in one). `shellcheck` also runs in `ci.yml`; red, it is a finding even though it does not block.
 - The image job builds and smokes the container on every PR (`.github/scripts/smoke.sh`: healthz, OAuth, bash, job kill); the `deb` job installs the package in a clean Debian. Both prove the shipping artefacts, not just the code.
 - `tests/public_tree.rs` scans every tracked file (minus `.dz/`) for facts about our own infrastructure.
 
