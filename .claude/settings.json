@@ -13,27 +13,5 @@
       "Bash(docker *:*)",
       "Bash(cargo deb:*)"
     ]
-  },
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash(git commit:*)",
-        "hooks": [
-          {
-            "type": "command",
-            "command": ".claude/hooks/pre-commit.sh"
-          }
-        ]
-      },
-      {
-        "matcher": "Bash(git push:*)",
-        "hooks": [
-          {
-            "type": "command",
-            "command": ".claude/hooks/pre-push.sh"
-          }
-        ]
-      }
-    ]
   }
 }

@@ -4,7 +4,6 @@
 //!   `cd "$(dirname "$0")/.."` to the repo root first.
 //! - `bin/setup` seeds `.env` from `.env.example` only when `.env` is absent
 //!   (mode 600) and never overwrites real credentials.
-//! - `bin/setup` wires the pre-commit gate: `git config core.hooksPath .githooks`.
 //! - `.env.example` points runtime state at repo-local `.local/` paths, so a
 //!   fresh non-root checkout never writes to `/var/lib`.
 //! - `bin/stop` kills the pid `bin/dev` recorded even when that pid is the
@@ -25,11 +24,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 const REPO_ROOT: &str = env!("CARGO_MANIFEST_DIR");
-const HOOKS: &[&str] = &[
-    ".githooks/pre-commit",
-    ".claude/hooks/pre-commit.sh",
-    ".claude/hooks/pre-push.sh",
-];
 const GRADING: &str = "fmt --check\nclippy --locked --all-targets -- -D warnings\ntest --locked\n";
 
 const STUB_CARGO: &str = r#"#!/bin/sh
@@ -104,24 +98,12 @@ impl Sandbox {
         fs::write(stub_dir.join("cargo"), STUB_CARGO).expect("write cargo stub");
         fs::set_permissions(stub_dir.join("cargo"), fs::Permissions::from_mode(0o755))
             .expect("make cargo stub executable");
-        for (name, body) in [
-            (
-                "rustc",
-                "#!/bin/sh\necho rustc >> \"$PROBE_LOG\"\n[ \"${BAD_PROBE:-}\" != rustc ]\n",
-            ),
-            (
-                "git",
-                "#!/bin/sh\nif [ $# = 3 ]; then echo \"$3\" > .hooks-path; else cat .hooks-path 2>/dev/null; fi\n",
-            ),
-        ] {
-            fs::write(stub_dir.join(name), body).unwrap();
-            fs::set_permissions(stub_dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        for hook in HOOKS {
-            let dst = repo.join(hook);
-            fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            fs::copy(Path::new(REPO_ROOT).join(hook), dst).unwrap();
-        }
+        fs::write(
+            stub_dir.join("rustc"),
+            "#!/bin/sh\necho rustc >> \"$PROBE_LOG\"\n[ \"${BAD_PROBE:-}\" != rustc ]\n",
+        )
+        .unwrap();
+        fs::set_permissions(stub_dir.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
         Self {
             probe_log: temp.path().join("probes.log"),
             check_log: temp.path().join("checks.log"),
@@ -217,15 +199,6 @@ fn setup_seeds_env_from_example_when_absent() {
         0o600,
         "seeded .env must be mode 600, got {:o}",
         mode & 0o777
-    );
-    // bin/setup must leave the checkout's pre-commit gate wired: a fresh
-    // checkout gets .githooks as core.hooksPath.
-    assert_eq!(
-        fs::read_to_string(sandbox.repo.join(".hooks-path"))
-            .unwrap()
-            .trim(),
-        ".githooks",
-        "bin/setup must set core.hooksPath to .githooks"
     );
     sandbox.assert_cargo_ran_from_repo_root();
 }
@@ -585,36 +558,6 @@ fn check_normalizes_every_executed_failure_even_with_deferred_coverage() {
         75,
     );
     assert!(!sandbox.check_log.exists());
-}
-
-#[test]
-fn hooks_translate_only_partial_success_and_keep_agent_short_circuit() {
-    for hook in HOOKS {
-        for (status, expected) in [(0, 0), (79, 0), (75, 75), (1, 1), (42, 42)] {
-            let sandbox = Sandbox::new();
-            fs::write(
-                sandbox.repo.join("bin/check"),
-                format!(
-                    "#!/bin/sh\n[ \"$PWD\" = \"$CARGO_STUB_EXPECTED_ROOT\" ] || exit 90\necho gate >> \"$CHECK_LOG\"\nexit {status}\n"
-                ),
-            )
-            .unwrap();
-            let output = sandbox.run_path(hook, &[]);
-            assert_status(&output, expected);
-            assert!(sandbox.check_log.exists());
-            if status == 79 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains("partial"));
-                assert!(String::from_utf8_lossy(&output.stderr).contains("CI"));
-            }
-        }
-    }
-    for hook in &HOOKS[1..] {
-        let sandbox = Sandbox::new();
-        fs::write(sandbox.repo.join(".hooks-path"), ".githooks\n").unwrap();
-        assert_status(&sandbox.run_path(hook, &[("BAD_CHECK", "fmt")]), 0);
-        assert!(!sandbox.check_log.exists());
-        assert!(!sandbox.probe_log.exists());
-    }
 }
 
 #[test]

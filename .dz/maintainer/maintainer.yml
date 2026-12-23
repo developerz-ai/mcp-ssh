@@ -33,7 +33,7 @@ triage:
   stale_action: comment_then_close
   close_inactive_after_days: 60
   # CLAUDE.md's NEVER entries that describe a change someone could propose, plus its "NOT building"
-  # list. `--no-verify` and force-pushing `main` are rules for how to work, not proposals.
+  # list. Force-pushing `main` is a rule for how to work, not a proposal.
   non_goals:
     - "Logging or returning the password or a token: in responses, errors or logs"
     - "Running as root instead of a dedicated service user"

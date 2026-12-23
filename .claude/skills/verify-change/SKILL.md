@@ -1,5 +1,5 @@
 ---
-description: Prove a change in developerz-ai/mcp-ssh before committing or opening a pull request — the repo's own install, run and check commands. Use before every commit.
+description: Prove a change in developerz-ai/mcp-ssh before opening a pull request — the repo's own install, run and check commands. Use before every pull request.
 applies: [rust]
 ---
 
@@ -10,13 +10,13 @@ applies: [rust]
 
 ## The one gate
 
-`bin/check` is the local gate, used by the pre-commit hook. CI independently runs
+`bin/check` is the local gate, run on demand: there are no git hooks. CI independently runs
 the same three Rust checks, plus audit, shellcheck and packaging checks. Local
 success proves this gate's coverage, not every CI job or environment.
 
 | Step | Command | What it is |
 |------|---------|------------|
-| install | `bin/setup` | cd to the repo root, require cargo, seed .env from .env.example only when .env is absent (chmod 600, never overwrite real credentials), point git at `.githooks` (pre-commit runs `bin/check`), then `cargo build --locked` |
+| install | `bin/setup` | cd to the repo root, require cargo, seed .env from .env.example only when .env is absent (chmod 600, never overwrite real credentials), then `cargo build --locked` |
 | run | `bin/dev` | loads `.env`, writes `.local/dev.pid`, then `cargo watch -x 'run -- serve'` (or `exec cargo run -- serve`) — state under `.local/` per `.env.example`; on developerz.ai runs, start it with code_bash_background when you need a running stack |
 | prove | `bin/check` | `cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked` (unit + the `tests/e2e` suite) |
 | e2e | `bin/e2e` | just the end-to-end suite: boots the real binary per test and drives it over HTTP |
@@ -69,7 +69,7 @@ The exit contract above is authoritative. Keep exactly three grading commands:
   Optional coverage cannot hide a failure. Conversely, missing prerequisites
   take precedence over a latent source failure: no grading command runs then.
 - Return 0 only after all three checks pass with private-word coverage supplied.
-  Hooks may permit 0 and 79, but must preserve refusal and failure statuses.
+  A caller may accept 0 and 79, but must preserve refusal and failure statuses.
 
 ## Status mapping in the current gate
 
@@ -86,10 +86,6 @@ The exit table above is the contract source; this section maps it onto what
 | Executed fmt, clippy or test fails | 1, even for a child's 75 or 79 |
 | Missing prerequisite plus latent check failure | 75, no grading command runs |
 | Optional coverage absent plus executed failure | 1, never 79 |
-
-The hooks translate that mapping: they accept 0 and 79 as a pass, and pass 75
-and every other non-zero straight through, so a refused or red gate never
-reaches a commit.
 
 What pins each row:
 
@@ -112,9 +108,12 @@ What pins each row:
   every executed failure is normalized to 1 (`|| exit 1`).
 - **Deferral** (`bin/check:55-58`): 79 is reachable only after all three pass
   with the run marked partial, and never on a failure.
-- **Regression coverage** (`tests/dev_scripts.rs`): `:274-291` fakes each
-  probe and asserts 75 with no grading command run, `:293-318` the
-  coverage/required mapping, `:320-340` normalization, `:356-384` the hooks.
+- **Regression coverage** (`tests/dev_scripts.rs`):
+  `check_refuses_missing_tools_and_unusable_selected_proxies_before_grading` fakes
+  each probe and asserts 75 with no grading command run,
+  `check_private_word_coverage_controls_only_success_status` the coverage/required
+  mapping, `check_normalizes_every_executed_failure_even_with_deferred_coverage`
+  the normalization.
 
 ### The `command -v` finding (PR #83)
 
@@ -123,7 +122,7 @@ PR #83 is closed and unmerged; leave it and its branch untouched. Its
 case open: installed proxies do not prove usable tools, so a present rustc,
 rustfmt or Clippy component that cannot run used to surface as a child
 failure instead of a refusal. The current gate answers that finding by running
-each tool (`bin/check:7-16`), and `tests/dev_scripts.rs:274-291` keeps the
+each tool (`bin/check:7-16`), and `tests/dev_scripts.rs` keeps the
 answer honest: with every probe faked to fail, the gate exits 75 and invokes
 no grading command.
 

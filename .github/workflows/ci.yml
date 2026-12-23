@@ -86,7 +86,7 @@ jobs:
       # The installer runs as root via `curl | sudo bash`.
       - run: >-
           shellcheck bin/* deploy/install.sh deploy/debian/postinst
-          .githooks/pre-commit .claude/hooks/*.sh .github/scripts/*.sh
+          .github/scripts/*.sh
 
   version:
     if: startsWith(github.ref, 'refs/tags/v')

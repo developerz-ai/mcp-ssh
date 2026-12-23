@@ -11,7 +11,6 @@
 - Weaken or bypass the auth middleware.
 - Add more MCP tools to dodge a param. Parametrize the existing surface.
 - Force-push `main`.
-- `--no-verify` on commits — fix the hook.
 
 ## Response Rules
 
@@ -42,7 +41,7 @@ Deps pinned to latest stable at implementation time.
 
 | Task | Command |
 |---|---|
-| First-time setup (`cargo build --locked`; seeds `.env` from `.env.example` if absent; activates the pre-commit hook) | `bin/setup` |
+| First-time setup (`cargo build --locked`; seeds `.env` from `.env.example` if absent) | `bin/setup` |
 | Full gate (fmt --check + clippy --locked --all-targets -D warnings + cargo test --locked; e2e + dev_scripts included) | `bin/check` |
 | Run locally (watch + reload, loads `.env`, state in `.local/`) | `bin/dev` |
 | Stop `bin/dev` (targets the pid in `.local/dev.pid` and its children only, args-checked — never a name-based hunt for `mcp-ssh serve`) | `bin/stop` |
@@ -51,7 +50,7 @@ Deps pinned to latest stable at implementation time.
 | Build / test / single test / format + lint | `cargo build` / `cargo test` / `cargo test <pattern>` / `cargo fmt && cargo clippy` |
 | Run the binary | `cargo run -- serve` |
 
-`.githooks/pre-commit` (activated by `bin/setup`) runs `bin/check` on every commit.
+No git hooks: run `bin/check` before opening a pull request. CI runs the same three commands.
 Secrets and local config: copy `.env.example` → `.env`; `.env` is gitignored.
 
 ## Module map
