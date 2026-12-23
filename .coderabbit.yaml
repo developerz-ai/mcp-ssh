@@ -117,7 +117,8 @@ reviews:
     - path: ".github/workflows/**"
       instructions: |
         GitHub-hosted runners only (public repo). Every action is pinned to a full
-        commit SHA. Required checks: fmt, check (clippy -D warnings + tests).
+        commit SHA. Required checks: fmt, check (clippy -D warnings + tests),
+        audit, builds (image + deb).
 
     # Dockerfile
     - path: "Dockerfile"

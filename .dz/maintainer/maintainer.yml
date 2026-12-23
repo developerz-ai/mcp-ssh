@@ -11,7 +11,8 @@
 # CLAUDE.md is the authority and this file never relaxes it. Its NEVER list is `non_goals` below: a
 # PR that matches one is declined with the rule quoted, whoever opened it.
 #
-# The gate is the repo's `main-protection` ruleset, not this file: it requires `fmt` and `check`.
+# The gate is the repo's `main-protection` ruleset, not this file: it requires `fmt`, `check`, `audit`
+# and `builds` (`image` and `deb` in one).
 # Read it before trusting any sentence here about it: `gh api repos/developerz-ai/mcp-ssh/rulesets`.
 version: 1
 
@@ -52,10 +53,12 @@ pr:
   wait_for_other_bots: [coderabbit, copilot]
   # The `main-protection` ruleset's required checks, named so the agent knows which red check is
   # the author's to fix. Re-check against the ruleset when either changes; this list is not the
-  # ruleset. `audit` and `shellcheck` run in ci.yml but are not required.
+  # ruleset. `shellcheck` runs in ci.yml but is not required.
   required_checks:
     - "fmt"
     - "check"
+    - "audit"
+    - "builds"
   auto_merge: true
   # Every author's PR is reviewed, babysat and merged on green, except what `escalate` holds for a
   # human and what `non_goals` declines. Whether an author is outside is the platform's read of
