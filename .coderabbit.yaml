@@ -116,8 +116,8 @@ reviews:
     # CI
     - path: ".github/workflows/**"
       instructions: |
-        Runner: ubuntu-latest (public repo: GitHub-hosted). Pin actions to major versions.
-        Required jobs: fmt, clippy (-D warnings), test.
+        GitHub-hosted runners only (public repo). Every action is pinned to a full
+        commit SHA. Required checks: fmt, check (clippy -D warnings + tests).
 
     # Dockerfile
     - path: "Dockerfile"
