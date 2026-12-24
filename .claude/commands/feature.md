@@ -1,7 +1,7 @@
 ---
 description: End-to-end feature/bug-sweep workflow for mcp-ssh — understand, diagnose against the deployed service, explore in parallel, split into path-disjoint slices, build with parallel agents in this one checkout (no worktrees), gate with bin/check, PR, sequential squash-merge, release via tag → .deb + GHCR. Tracks in GitHub issues. Reads intent from the prompt.
 argument-hint: <what you want built or fixed, plain language> [+ reference URL(s)]
-allowed-tools: Read, Write, Edit, Glob, Grep, Bash, Agent, Task, SendMessage, TaskCreate, TaskUpdate, TaskList, Skill, WebFetch, mcp__codegraph, mcp__sentry-mcp
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash, Agent, Task, SendMessage, TaskCreate, TaskUpdate, TaskList, Skill, WebFetch, mcp__ulsp, mcp__sentry-mcp
 ---
 
 # /feature
@@ -70,7 +70,7 @@ Whole-crate green is the coordinator's, once, **in the background**, after every
 
    Never mutate a live host. A finding with a real fingerprint outranks one derived from reading alone.
 
-4. **Explore (parallel).** `Agent` Explore agents, very thorough, disjoint areas. `.codegraph/` exists — `codegraph_explore` (or `codegraph explore "<question>"`) before grepping. Start from `CLAUDE.md`'s "Module map" / "Where to look". Every finding: severity, `file:line`, one-sentence defect statement, **concrete failure scenario** (inputs → wrong outcome). Demand two more: doc claims **falsified**, and brief premises that held **true** — so you neither re-fix working code nor re-verify settled ground. Ranked worklist; log what the survey couldn't cover. Multi-slice → `/planx` first. **Protect your own context**: don't read what an agent will report; one thorough agent beats three shallow ones plus your own reading.
+4. **Explore (parallel).** `Agent` Explore agents, very thorough, disjoint areas. Ask ulsp before grepping: its `explore` MCP tool, which indexes at the first question (in a shell, `ulsp init` once, then `ulsp explore "<question>"`). Start from `CLAUDE.md`'s "Module map" / "Where to look". Every finding: severity, `file:line`, one-sentence defect statement, **concrete failure scenario** (inputs → wrong outcome). Demand two more: doc claims **falsified**, and brief premises that held **true** — so you neither re-fix working code nor re-verify settled ground. Ranked worklist; log what the survey couldn't cover. Multi-slice → `/planx` first. **Protect your own context**: don't read what an agent will report; one thorough agent beats three shallow ones plus your own reading.
 
 5. **Fold in live user reports as first-class findings.** A mid-run tool-call transcript, GlitchTip event or `journalctl` line is *confirmed on a real host* and routinely outranks the audit's own findings. Reproduce, root-cause, rank above equal-severity read-only findings. In-flight agent owns those files → extend its brief with `SendMessage`, never a second agent on the same paths.
 
