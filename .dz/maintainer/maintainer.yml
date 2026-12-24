@@ -4,7 +4,8 @@
 # FULLY AI-MAINTAINED, on the same posture as developerz-ai/wurk and developerz-ai/db-mcp-gateway
 # (owner, 2026-11-14: no human maintenance unless we add new features). For everyone, org members,
 # collaborators and the dependency bots alike, the agent triages, answers, reviews, declines with a
-# reason, merges on green and closes what has stalled on its reporter or author. A human is asked
+# reason and closes what has stalled on its reporter or author. It merges its own and the dependency
+# bots' PRs; a person with write access merges the rest. A human is asked
 # only for a breaking change (`escalate`) and the platform's hardcoded asks (security reports,
 # license, CLA).
 #
@@ -60,10 +61,9 @@ pr:
     - "audit"
     - "builds"
   auto_merge: true
-  # Every author's PR is reviewed, babysat and merged on green, except what `escalate` holds for a
-  # human and what `non_goals` declines. Whether an author is outside is the platform's read of
-  # their real repo permission, never `author_association`.
-  auto_merge_scope: any
+  # The bot merges its own and the dependency bots' pull requests. It reviews everyone else's, and a
+  # person with write access merges those once CI is green and every comment is resolved.
+  auto_merge_scope: own_and_dependency_bots
   require_review: true
   large_threshold_lines: 660
   close_awaiting_author_after_days: 60
