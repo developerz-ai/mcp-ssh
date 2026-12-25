@@ -121,7 +121,7 @@ review:
     - path: "src/**"
       instructions: >-
         A user-visible change adds its line to docs/changelog/unreleased.md in the same PR, and a
-        new or removed src file updates CLAUDE.md's module map (tests/module_map.rs enforces it).
+        new or removed src file updates docs/module-map.md (tests/module_map.rs enforces it).
 
 # scout: the platform's survey of this repo files only what is already BROKEN (red CI, failing
 # tests, a security advisory, a broken build or link), never an improvement idea. `off` stops it.

@@ -18,7 +18,7 @@ Rust 2024 + Cargo, toolchain pinned in `rust-toolchain.toml`. The gate is `bin/c
 - Kills: `kill(2)` only, the tri-state probe (unknown is never gone), success means the group probed gone, a pgid from another boot is never signalled. Callers only render a `KillOutcome`.
 - The reaper never kills, and never ages out a running job.
 - No `unwrap`/`expect` outside `main` and tests; no `std::sync::Mutex` on the request path; typed errors with `thiserror`.
-- Files ≤300 non-test LOC; a new or removed `src` file updates CLAUDE.md's module map (`tests/module_map.rs` fails otherwise).
+- Files ≤300 non-test LOC; a new or removed `src` file updates docs/module-map.md (`tests/module_map.rs` fails otherwise).
 - A user-visible change adds its line to `docs/changelog/unreleased.md` in the same PR.
 - `rust-toolchain.toml`, `Cargo.toml` `rust-version` and the Dockerfile base move together, in one PR.
 - A security-path finding (auth, OAuth, config/credentials, command execution, signalling) is must-fix: there is no human merge behind the bot, so the review is the gate.

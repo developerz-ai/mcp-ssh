@@ -1,4 +1,4 @@
-//! Guards against drift between `src/` and CLAUDE.md's "## Module map", the
+//! Guards against drift between `src/` and `docs/module-map.md`, the
 //! repo's stated navigation aid, and enforces the file-size rule.
 //!
 //! Rules:
@@ -20,13 +20,13 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The "## Module map" section of CLAUDE.md, up to the next `## ` heading.
+/// The "## Module map" section of docs/module-map.md, up to the next `## ` heading.
 fn module_map_section() -> String {
-    let claude = fs::read_to_string(root().join("CLAUDE.md")).expect("read CLAUDE.md");
-    let start = claude
+    let doc = fs::read_to_string(root().join("docs/module-map.md")).expect("read module map");
+    let start = doc
         .find("\n## Module map")
-        .expect("CLAUDE.md has a `## Module map` section");
-    let body = &claude[start + 1..];
+        .expect("docs/module-map.md has a `## Module map` section");
+    let body = &doc[start + 1..];
     let end = body[3..].find("\n## ").map_or(body.len(), |i| i + 3);
     body[..end].to_string()
 }
@@ -103,6 +103,18 @@ fn non_test_loc(source: &str) -> usize {
     lines.len()
 }
 
+/// Every agent session loads CLAUDE.md whole: reference detail belongs in `docs/`, behind a pointer.
+#[test]
+fn claude_md_stays_small() {
+    let bytes = fs::metadata(root().join("CLAUDE.md"))
+        .expect("stat CLAUDE.md")
+        .len();
+    assert!(
+        bytes <= 16_000,
+        "CLAUDE.md is {bytes} bytes; move detail to docs/"
+    );
+}
+
 #[test]
 fn every_path_in_the_module_map_exists() {
     let missing: Vec<String> = src_paths(&module_map_section())
@@ -111,7 +123,7 @@ fn every_path_in_the_module_map_exists() {
         .collect();
     assert!(
         missing.is_empty(),
-        "CLAUDE.md module map names paths that don't exist: {missing:?}"
+        "docs/module-map.md names paths that don't exist: {missing:?}"
     );
 }
 
@@ -124,7 +136,7 @@ fn every_source_file_has_a_module_map_row() {
         .collect();
     assert!(
         unnamed.is_empty(),
-        "source files with no row in CLAUDE.md's module map: {unnamed:?}"
+        "source files with no row in docs/module-map.md: {unnamed:?}"
     );
 }
 

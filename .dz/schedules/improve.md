@@ -23,7 +23,7 @@ Read a failing job's log before deciding anything. A red run whose log names a m
 2. Advisories, then dependency majors Dependabot could not land (rmcp, axum, rusqlite), one per PR.
 3. The toolchain, when more than one stable release behind: `rust-toolchain.toml`, `Cargo.toml` `rust-version` and the Dockerfile `FROM` together, new clippy lints fixed. Dependabot cannot do this (it ignores the cargo-chef base on purpose).
 4. Open bugs, each starting from a test that fails on `main`.
-5. Docs drift: README, CLAUDE.md (the module map, the tool table), `docs/`; quote the doc line and the code.
+5. Docs drift: README, CLAUDE.md, `docs/` (the module map, the tool table); quote the doc line and the code.
 6. Hidden failures: an `|| true`, a `2>/dev/null`, a `continue-on-error`, an `.ok()` or `let _ =` that drops an error. Make it fail, or handle it visibly. A documented, deliberate fallback stays.
 7. Simplification: dead code, duplicated logic, a file past the 300-LOC cap, slow or flaky tests.
 
