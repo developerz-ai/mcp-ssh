@@ -17,7 +17,7 @@ TLS is deliberately **not** in the binary (keeps deps minimal). A reverse proxy 
 
 ## 🗺️ Module map
 
-By area — the file-by-file map (kept exact, and checked by `tests/module_map.rs`) is in [`CLAUDE.md`](../CLAUDE.md#module-map).
+By area — the file-by-file map (kept exact, and checked by `tests/module_map.rs`) is in [`module-map.md`](module-map.md#module-map).
 
 | Area | Responsibility |
 |---|---|
