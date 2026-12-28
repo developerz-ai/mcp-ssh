@@ -6,8 +6,7 @@
 # collaborators and the dependency bots alike, the agent triages, answers, reviews, declines with a
 # reason and closes what has stalled on its reporter or author. It merges its own and the dependency
 # bots' PRs; a person with write access merges the rest. A human is asked
-# only for a breaking change (`escalate`) and the platform's hardcoded asks (security reports,
-# license, CLA).
+# only for the platform's hardcoded asks (security reports, license, CLA); see `escalate`.
 #
 # CLAUDE.md is the authority and this file never relaxes it. Its NEVER list is `non_goals` below: a
 # PR that matches one is declined with the rule quoted, whoever opened it.

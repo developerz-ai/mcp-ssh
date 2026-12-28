@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit
       - run: cargo audit
@@ -99,7 +99,7 @@ jobs:
       - run: >-
           shellcheck bin/* deploy/install.sh deploy/debian/postinst
           .github/scripts/*.sh
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: zizmor@1.33.1
       # actionlint checks the syntax, the expressions and (with shellcheck) every `run:`
@@ -234,7 +234,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.ref, 'refs/tags/') }} # zizmor: ignore[cache-poisoning] a tag skips it
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deb
       - run: cargo deb --locked
@@ -255,7 +255,7 @@ jobs:
               .github/scripts/smoke.sh http://127.0.0.1:1337 || { cat /tmp/serve.log; exit 1; }
           '
       # The same package under a real systemd: a fresh install, the upgrade from the latest
-      # release started from inside the service, rollbacks. About two minutes.
+      # release started from inside the service, rollbacks. About two and a half minutes.
       - name: Install, upgrade and roll back on systemd
         run: .github/scripts/systemd.sh target/debian/*.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
