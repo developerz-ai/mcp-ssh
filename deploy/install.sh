@@ -108,7 +108,7 @@ database() {
   db="$(service_env MCP_SSH_DB)"
   if [ -z "$db" ]; then
     conf="$(service_env MCP_SSH_CONFIG)"
-    db="$(sed -nE "s/^[[:space:]]*db_path[[:space:]]*=[[:space:]]*[\"']([^\"']+).*/\\1/p" \
+    db="$(sed -nE "s/^[[:space:]]*[\"']?db_path[\"']?[[:space:]]*=[[:space:]]*[\"']([^\"']+).*/\\1/p" \
       "$(service_path "${conf:-$CONF}")" 2>/dev/null)" || true
   fi
   service_path "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"

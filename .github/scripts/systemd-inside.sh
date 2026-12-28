@@ -250,8 +250,10 @@ mv "$STATE/mcp-ssh.db" "$STATE/moved.db"
 dropin=/run/systemd/system/mcp-ssh.service.d/db.conf
 mkdir -p "${dropin%/*}"
 printf "db_path = '%s'\n" "$STATE/moved.db" >/tmp/moved.toml
+printf '"db_path" = "%s"\n' "$STATE/moved.db" >/tmp/quoted.toml
 printf '# MCP_SSH_DB=/nowhere\nMCP_SSH_DB="%s"\n' "$STATE/moved.db" >/tmp/moved.env
 for setting in "Environment=MCP_SSH_CONFIG=/tmp/moved.toml" \
+  "Environment=MCP_SSH_CONFIG=/tmp/quoted.toml" \
   "Environment=MCP_SSH_DB=/nowhere\nEnvironmentFile=/tmp/moved.env" \
   "Environment=MCP_SSH_DB=${STATE#/}/moved.db" \
   "WorkingDirectory=$STATE\nEnvironment=MCP_SSH_DB=moved.db" \

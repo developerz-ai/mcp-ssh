@@ -113,19 +113,18 @@ async fn copy_across(live: &LiveFiles, src: &str, dest: &str) -> Result<(), File
 
 /// Put the copy `tmp` in place, open to whom `src` is, and remove `src`, if that is
 /// still what was `copied`: whatever was written to it since would be removed with it.
-/// Blocks, so that little can be written between that look and the removal.
+/// Blocks, so that little can be written between the last look and the removal.
 fn settle(tmp: &Path, src: &str, dest: &str, copied: &Metadata) -> Result<(), FileError> {
-    let changed = || FileError::ChangedMeanwhile {
-        path: src.to_string(),
+    let look = || match std::fs::metadata(src) {
+        Ok(now) if is_unchanged(copied, &now) => Ok(()),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(io_err("move", src)(e)),
+        _ => Err(FileError::ChangedMeanwhile {
+            path: src.to_string(),
+        }),
     };
-    let now = std::fs::metadata(src).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => changed(),
-        _ => io_err("move", src)(e),
-    })?;
-    if !is_unchanged(copied, &now) {
-        return Err(changed());
-    }
-    keep_access("move", src, Path::new(src), &now, tmp)?;
+    look()?; // so that what `copied` says of its access still holds
+    keep_access("move", src, Path::new(src), copied, tmp)?;
+    look()?; // again: setting it took several system calls
     noreplace(tmp, Path::new(dest)).map_err(|e| match e.raw_os_error() {
         Some(libc::EEXIST) => destination_exists(dest),
         _ => io_err("move to", dest)(e),
@@ -293,6 +292,28 @@ mod tests {
             refused += usize::from(outcome.is_err());
         }
         assert!(refused > 0);
+    }
+
+    /// The last look at the source comes after the copy got its access. Here the copy is
+    /// a second name of the source, so giving it access changes the source just then.
+    #[test]
+    fn settle_sees_a_change_made_while_access_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let (src, tmp, dest) = (path("src"), path("tmp"), path("dest"));
+        std::fs::write(&src, "payload").unwrap();
+        std::fs::hard_link(&src, &tmp).unwrap();
+        let copied = std::fs::metadata(&src).unwrap();
+        // A file's times only move with the kernel's clock tick.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let settled = settle(Path::new(&tmp), &src, &dest, &copied);
+        assert!(
+            matches!(settled, Err(FileError::ChangedMeanwhile { .. })),
+            "{settled:?}"
+        );
+        assert!(Path::new(&src).exists(), "source kept");
+        assert!(!Path::new(&dest).exists(), "nothing published");
     }
 
     /// A deploy that repoints the destination's directory midway costs no temp file.
