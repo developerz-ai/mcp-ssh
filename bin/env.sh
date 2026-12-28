@@ -5,6 +5,8 @@
 # `MCP_SSH_PASS=… bin/mcp-token` means what it says.
 
 if [ -f .env ]; then
+  # The server puts MCP_SSH_PORT over the port of MCP_SSH_BIND: a bind already set keeps its own.
+  [ -z "${MCP_SSH_BIND:-}" ] || : "${MCP_SSH_PORT=}"
   given=()
   for name in "${!MCP_SSH_@}" "${!SENTRY_@}" "${!RUST_LOG@}"; do
     given+=("$name=${!name}")

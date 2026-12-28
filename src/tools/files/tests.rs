@@ -1018,6 +1018,125 @@ async fn a_path_swapped_for_the_live_database_costs_no_lock() {
     assert_eq!(locks_held(&at("live.db")), held, "a lock was dropped");
 }
 
+/// A request can be dropped at any await. Wherever that is, and wherever before it the
+/// path came to name the database, no descriptor of it is closed.
+#[tokio::test]
+async fn a_dropped_open_of_the_live_database_costs_no_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let db = crate::db::Db::open(&at("live.db")).unwrap();
+    let guards = FileGuards::new(db.live_files());
+    std::fs::write(at("plain"), "x").unwrap();
+    let held = locks_held(&at("live.db"));
+    let name = |target: &str| {
+        let _ = std::fs::remove_file(at("path"));
+        std::fs::hard_link(at(target), at("path")).unwrap();
+    };
+    for swapped in 0..12 {
+        for dropped in 1..12 {
+            name("plain");
+            let path = at("path");
+            let mut read = Box::pin(super::read(&guards, path.to_str().unwrap(), 0, 1));
+            if steps_tests::advance(read.as_mut(), swapped).is_some() {
+                break;
+            }
+            name("live.db");
+            let _ = steps_tests::advance(read.as_mut(), dropped);
+            drop(read);
+            let now = locks_held(&at("live.db"));
+            assert_eq!(now, held, "swapped at {swapped}, dropped {dropped} later");
+        }
+    }
+}
+
+/// A deploy points `current` at the next release while a change is under way. What it
+/// has not yet written must not land in the release the path no longer leads to, and
+/// be reported as done; nor may a temp file stay behind there.
+#[tokio::test]
+async fn a_change_never_lands_where_the_path_no_longer_leads() {
+    let (mut refused, mut done) = (0, 0);
+    for path in ["current/conf", "link"] {
+        for action in ["edit", "write", "append"] {
+            for step in 0..60 {
+                let dir = tempfile::tempdir().unwrap();
+                let at = |name: &str| dir.path().join(name);
+                let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+                let point = |release: &str| {
+                    for (link, to) in [
+                        ("current", release.to_string()),
+                        ("link", format!("{release}/conf")),
+                    ] {
+                        std::os::unix::fs::symlink(to, at("next")).unwrap();
+                        std::fs::rename(at("next"), at(link)).unwrap();
+                    }
+                };
+                for release in ["r1", "r2"] {
+                    std::fs::create_dir(at(release)).unwrap();
+                    std::fs::write(at(release).join("conf"), "old").unwrap();
+                }
+                point("r1");
+
+                let (guards, path) = (FileGuards::default(), at(path));
+                let path = path.to_str().unwrap();
+                let change = async {
+                    match action {
+                        "edit" => super::edit(&guards, path, "old", "new", false).await,
+                        "write" => super::write(&guards, path, "new").await,
+                        _ => super::append(&guards, path, "new").await,
+                    }
+                };
+                let mut change = std::pin::pin!(change);
+                if steps_tests::advance(change.as_mut(), step).is_some() {
+                    break;
+                }
+                let before = read("r1/conf");
+                point("r2");
+                let outcome = change.await;
+
+                let case = format!("{action} {path}, repointed at step {step}: {outcome:?}");
+                assert_eq!(read("r1/conf"), before, "{case}");
+                match outcome {
+                    Ok(_) => {
+                        let changed = [before, read("r2/conf")].iter().any(|t| t != "old");
+                        assert!(changed, "{case}");
+                        done += 1;
+                    }
+                    Err(FileError::ChangedMeanwhile { .. }) => {
+                        assert_eq!(read("r2/conf"), "old", "{case}");
+                        refused += 1;
+                    }
+                    Err(e) => panic!("{case}: {e:?}"),
+                }
+                for release in ["r1", "r2"] {
+                    let left = std::fs::read_dir(at(release)).unwrap().count();
+                    assert_eq!(left, 1, "{case}: temp left in {release}");
+                }
+            }
+        }
+    }
+    assert!(refused > 0 && done > 0, "{refused} refused, {done} done");
+}
+
+/// `dir/` asks for a directory: no file is created or replaced by that name.
+#[tokio::test]
+async fn a_path_that_ends_in_a_slash_is_never_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), "old").unwrap();
+    for name in ["file/", "new/"] {
+        let path = dir.path().join(name);
+        let path = path.to_str().unwrap();
+        assert!(path.ends_with('/'));
+        assert!(write(path, "x").await.is_err(), "write {name}");
+        assert!(append(path, "x").await.is_err(), "append {name}");
+    }
+    let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("file")).unwrap(),
+        "old"
+    );
+}
+
 /// The guard on the guard: an open anywhere else in the tools would skip the check.
 #[test]
 fn files_are_opened_only_through_the_checked_opener() {

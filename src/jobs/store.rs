@@ -184,7 +184,7 @@ impl JobRepo {
                                 r.get::<_, Option<i64>>(1)?,
                                 r.get::<_, Option<String>>(2)?,
                             ),
-                            tail: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            tail: r.get(3)?,
                         })
                     },
                 )

@@ -5,8 +5,6 @@
 //! Ops return *facts* — a [`FileOutcome`] or a typed [`FileError`] — never a
 //! finished sentence. The agent-facing wording, and every hint that names the
 //! `file` tool's own actions, is rendered by the adapter in [`super`].
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use tokio::fs;
@@ -19,6 +17,9 @@ mod read;
 mod remove;
 mod rename;
 mod shell;
+#[cfg(test)]
+mod steps_tests;
+mod sys;
 mod write;
 
 pub(in crate::tools) use edit::MAX_EDIT_BYTES;
@@ -136,8 +137,17 @@ pub enum FileError {
     TextNotFound { path: String, crlf: bool },
     #[error("text occurs at least {at_least} times in {path}")]
     TextNotUnique { path: String, at_least: usize },
-    #[error("{path} changed while it was being edited")]
+    /// By a program outside this server, or the path now leads to another file.
+    #[error("{path} changed meanwhile")]
     ChangedMeanwhile { path: String },
+    /// The new file would have been open to others than the old one.
+    #[error("{op} {path}: {source}")]
+    AccessNotKept {
+        op: &'static str,
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("{path} is a non-empty directory")]
     DirectoryNotEmpty { path: String },
     #[error("grep {path}: is a directory")]
@@ -167,12 +177,6 @@ pub enum FileError {
 fn io_err(op: &'static str, path: &str) -> impl FnOnce(std::io::Error) -> FileError {
     let path = path.to_string();
     move |source| FileError::Io { op, path, source }
-}
-
-/// `p` for a call that std has no wrapper for.
-fn c_path(p: &Path) -> std::io::Result<CString> {
-    CString::new(p.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
 }
 
 /// Deepest a recursive `list` (`find`) descends below its starting point. The

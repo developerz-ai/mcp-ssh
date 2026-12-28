@@ -3,7 +3,7 @@
 //! memory; only the tokens reach the database.
 use rusqlite::{Transaction, TransactionBehavior};
 
-use super::clients::registered_at;
+use super::clients::{keep_until_redeemed, registered_at};
 use super::pair::{Grant, hashes, insert_pair, new_tokens};
 use super::{CodeError, ConsentRequest, FAMILY_TTL, GrantError, Store, Tokens, secs, unavailable};
 use crate::db::now_unix;
@@ -16,6 +16,12 @@ pub(super) struct Approval {
     /// [`registered_at`] when it was approved. Redemption requires the same value: a
     /// revocation renews it, and a client dropped since then has none.
     registered_at: i64,
+}
+
+impl Approval {
+    pub(super) fn client_id(&self) -> &str {
+        &self.request.client_id
+    }
 }
 
 impl Store {
@@ -34,21 +40,25 @@ impl Store {
     /// dropped while the login page was open: a revocation reaches a pending code only
     /// through the client's registration, so without one it could not be called back.
     pub async fn new_code(&self, request: ConsentRequest) -> Result<String, CodeError> {
-        let client_id = request.client_id.clone(); // moves into the blocking DB call
-        let registered_at = self
-            .db
-            .call(move |conn| registered_at(conn, &client_id))
+        let codes = self.codes.clone();
+        let now = now_unix();
+        self.db
+            .call(move |conn| {
+                keep_until_redeemed(conn, &request.client_id, now)?;
+                let registered_at = registered_at(conn, &request.client_id)?;
+                Ok(registered_at.map(|registered_at| {
+                    codes.blocking_insert(Approval {
+                        request,
+                        registered_at,
+                    })
+                }))
+            })
             .await
             .map_err(|e| {
                 unavailable("new_code", e);
                 CodeError::Unavailable
             })?
-            .ok_or(CodeError::Unregistered)?;
-        let approval = Approval {
-            request,
-            registered_at,
-        };
-        Ok(self.codes.insert(approval).await)
+            .ok_or(CodeError::Unregistered)
     }
 
     /// Exchange a code (with its PKCE verifier) for a new login's token pair. The
@@ -62,35 +72,37 @@ impl Store {
         redirect_uri: &str,
         client_id: Option<&str>,
     ) -> Result<Tokens, GrantError> {
-        let Approval {
-            request,
-            registered_at: approved_under,
-        } = self
-            .codes
-            .take(code)
-            .await
-            .ok_or(GrantError::InvalidGrant)?;
-        if request.redirect_uri != redirect_uri
-            || client_id.is_some_and(|id| id != request.client_id)
-            || !verify_pkce(&request.challenge, verifier)
-        {
-            return Err(GrantError::InvalidGrant);
-        }
+        let codes = self.codes.clone();
+        let (code, verifier) = (code.to_owned(), verifier.to_owned());
+        let (redirect_uri, client_id) = (redirect_uri.to_owned(), client_id.map(str::to_owned));
         let tokens = new_tokens();
-        let (pair, client) = (hashes(&tokens), request.client_id);
+        let pair = hashes(&tokens);
         let now = now_unix();
         let issued = self
             .db
             .call(move |conn| {
+                let Some(Approval {
+                    request,
+                    registered_at: approved_under,
+                }) = codes.blocking_take(&code)
+                else {
+                    return Ok(false);
+                };
+                if request.redirect_uri != redirect_uri
+                    || client_id.is_some_and(|id| id != request.client_id)
+                    || !verify_pkce(&request.challenge, &verifier)
+                {
+                    return Ok(false);
+                }
                 // Immediate: a revocation lands wholly before this check or after the
                 // insert, where it finds the tokens.
                 let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-                if registered_at(&tx, &client)? != Some(approved_under) {
+                if registered_at(&tx, &request.client_id)? != Some(approved_under) {
                     return Ok(false);
                 }
                 let family_id = random_token();
                 let grant = Grant {
-                    client_id: &client,
+                    client_id: &request.client_id,
                     family_id: &family_id,
                     family_expires: now.saturating_add(secs(FAMILY_TTL)),
                 };

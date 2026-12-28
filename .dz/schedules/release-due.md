@@ -22,6 +22,7 @@ git fetch --tags --unshallow origin 2>/dev/null || git fetch --tags origin
 last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main)
 git log --format='%h %cI %s' "$last"..origin/main -- src Cargo.toml Cargo.lock Dockerfile deploy/debian deploy/mcp-ssh.service
 grep -m1 '^version' Cargo.toml
+git ls-remote --tags origin "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"   # the stamped version's tag; nothing: never pushed
 ```
 
 The pathspec names what ships in the binary, the image and the `.deb`. `deploy/install.sh` is served from `main` directly and needs no release.
@@ -30,7 +31,8 @@ The pathspec names what ships in the binary, the image and the `.deb`. `deploy/i
 |---|---|
 | a command above failed | no verdict: surface it, file nothing |
 | empty | nothing |
-| the stamped version is already ahead of `$last` | nothing: a release is in flight, watch `ci.yml` on the tag |
+| the stamped version is already ahead of `$last`, and its tag is pushed | nothing: a release is in flight, watch `ci.yml` on the tag |
+| the stamped version is already ahead of `$last`, and its tag was never pushed | no new release: this one is merged and needs its tag. One ask, **Release `<stamped>`**, saying so, with only steps 4 and 5 of the ask below: `<next>` is `<stamped>`, and `<merge sha>` the commit that stamped it, `git log -1 --format=%H -G'^version = ' origin/main -- Cargo.toml` |
 | the oldest shipping commit is under 24 h old | usually nothing: next week's checkup sees it |
 | `main`'s latest `ci.yml` push run is not `success` | nothing: `cron.base_red_ask` owns a red `main` |
 | a breaking change in the window | no release ask. If no open issue titled `Major release pending` exists, file one for a maintainer, with no release steps |

@@ -35,13 +35,15 @@ impl LiveFiles {
     ///
     /// `meta` must come from a stat: opening the file to ask already does the harm.
     /// Compared by device and inode, so a link, a bind mount or a `..` hides nothing,
-    /// and looked up on each call, because `-wal` and `-shm` come and go.
-    pub async fn include(&self, meta: &Metadata) -> Result<bool> {
+    /// and looked up on each call, because `-wal` and `-shm` come and go. It blocks
+    /// on a few stats, rather than await them: whoever asks about a descriptor must
+    /// not be dropped before it has the answer.
+    pub fn include(&self, meta: &Metadata) -> Result<bool> {
         // A file can only be one of the paths; a directory, only above them.
         let depth = if meta.is_dir() { usize::MAX } else { 1 };
         for path in self.paths.iter() {
             for path in path.ancestors().take(depth) {
-                match tokio::fs::metadata(path).await {
+                match std::fs::metadata(path) {
                     Ok(live) if (live.dev(), live.ino()) == (meta.dev(), meta.ino()) => {
                         return Ok(true);
                     }

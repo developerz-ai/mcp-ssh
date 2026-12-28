@@ -57,7 +57,8 @@ grep -q '"isError":false' <<<"$out" || fail "job kill: $out"
 # of the failure message: they hold it.
 no_password() { # where from, words the reply must contain, reply
   grep -qF "$2" <<<"$3" || fail "$1: the check did not run"
-  ! grep -qF "$MCP_SSH_PASS" <<<"$3" || fail "$1 gives the agent the operator's password"
+  # Not grep: its arguments are in /proc for everyone to read.
+  [[ "$3" != *"$MCP_SSH_PASS"* ]] || fail "$1 gives the agent the operator's password"
 }
 no_password "a command's environment" 'PATH=' "$(call 5 bash '{"cmd":"env"}')"
 no_password "the server's own /proc/self/environ" '"id":6' \

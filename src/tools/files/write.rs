@@ -1,13 +1,14 @@
 //! `write` and `append`, and the atomic replacement `write` and `edit` share.
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
+use std::io::Write;
 use std::path::Path;
 
 use tokio::{fs, io::AsyncWriteExt};
 
 use super::access::keep_access;
-use super::guards::{FileGuards, Target};
+use super::guards::{FileGuards, Resolved, Target, is_unchanged};
 use super::open::{open_append, refuse_live, temp_sibling};
+use super::sys::blocking;
 use super::{FileError, FileOutcome, ensure_parent, io_err};
 use crate::db::LiveFiles;
 
@@ -35,18 +36,18 @@ pub async fn write(
 /// FIFO or socket is refused: the rename would put a plain file in its place. So
 /// is a file of the live database.
 ///
-/// `read_from` is the file `content` was derived from: if the target is no longer
-/// that file, untouched, nothing is written. Every other change made through this
-/// server waits for the target; a program that bypasses it (a `bash` command, say)
-/// does not, and what it writes between that last look and the rename right after
-/// is lost: rename(2) has no compare-and-swap.
+/// Nothing is written if the path has come to lead to another file, or if the target
+/// is no longer, untouched, the `read_from` that `content` was derived from. Every
+/// other change made through this server waits for the target; a program that bypasses
+/// it (a `bash` command, say) does not, and what it does between that last look and
+/// the rename right after goes unseen: rename(2) has no compare-and-swap.
 pub(super) async fn replace(
     live: &LiveFiles,
     target: &Target<'_>,
     content: &str,
     read_from: Option<&Metadata>,
 ) -> Result<(), FileError> {
-    let Target { op, path, file, .. } = target;
+    let (op, path, file) = (target.op, target.path, &target.resolved.file);
     let existing = match fs::metadata(file).await {
         Ok(meta) if !meta.is_file() && !meta.is_dir() => {
             return Err(FileError::NotRegularFile {
@@ -63,43 +64,51 @@ pub(super) async fn replace(
     let (tmp, mut out) = temp_sibling(file, existing.is_some())
         .await
         .map_err(io_err(op, path))?;
-    let renamed = async {
-        out.write_all(content.as_bytes()).await?;
-        out.sync_all().await?;
+    let replaced = async {
+        out.write_all(content.as_bytes())
+            .await
+            .map_err(io_err(op, path))?;
+        out.sync_all().await.map_err(io_err(op, path))?;
         if let Some(existing) = existing {
-            keep_access(file, &existing, &tmp).await?;
+            keep_access(op, path, file, &existing, &tmp).await?;
         }
-        if let Some(read_from) = read_from
-            && !is_unchanged(file, read_from).await?
-        {
-            return Ok(false);
+        let (tmp, resolved) = (tmp.clone(), target.resolved.clone());
+        let read_from = read_from.cloned();
+        let swapped = blocking(move || swap_in(&tmp, &resolved, read_from.as_ref()))
+            .await
+            .and_then(|swapped| swapped);
+        match swapped {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(changed_meanwhile(path)),
+            Err(e) => Err(io_err(op, path)(e)),
         }
-        fs::rename(&tmp, file).await?;
-        Ok(true)
     }
     .await;
-    if !matches!(renamed, Ok(true)) {
+    if replaced.is_err() {
         // Best effort: what gets reported is why there was no rename.
         let _ = fs::remove_file(&tmp).await;
     }
-    match renamed {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(FileError::ChangedMeanwhile {
-            path: path.to_string(),
-        }),
-        Err(e) => Err(io_err(op, path)(e)),
-    }
+    replaced
 }
 
-/// Whether `path` still names the very file `read_from` describes. Every write,
-/// truncation or chmod moves the ctime, which (unlike the mtime) nobody can set
-/// back; a file replaced by a rename has another inode.
-async fn is_unchanged(path: &Path, read_from: &Metadata) -> std::io::Result<bool> {
-    let version = |m: &Metadata| (m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec());
-    match fs::metadata(path).await {
-        Ok(now) => Ok(version(&now) == version(read_from)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+/// Put `tmp` in the target's place, or say `false` if it is not the one to replace any
+/// more. Blocks: nothing comes between the look and the rename but the kernel.
+fn swap_in(tmp: &Path, target: &Resolved, read_from: Option<&Metadata>) -> std::io::Result<bool> {
+    if !target.is_current()? {
+        return Ok(false);
+    }
+    if let Some(read_from) = read_from
+        && !is_unchanged(&target.file, read_from)?
+    {
+        return Ok(false);
+    }
+    std::fs::rename(tmp, &target.file)?;
+    Ok(true)
+}
+
+fn changed_meanwhile(path: &str) -> FileError {
+    FileError::ChangedMeanwhile {
+        path: path.to_string(),
     }
 }
 
@@ -111,13 +120,19 @@ pub async fn append(
 ) -> Result<FileOutcome, FileError> {
     ensure_parent(path).await?;
     // An `edit` that has already read the file would drop what is added now.
-    let _held = guards.hold_target("append to", path).await?;
-    let mut f = open_append(&guards.live, "append to", path).await?;
-    f.write_all(content.as_bytes())
-        .await
-        .map_err(io_err("append to", path))?;
-    // Flush before returning so a follow-up read is guaranteed to see the bytes.
-    f.flush().await.map_err(io_err("append to", path))?;
+    let target = guards.hold_target("append to", path).await?;
+    let (live, resolved) = (guards.live.clone(), target.resolved.clone());
+    let (named, added) = (path.to_string(), content.to_string());
+    blocking(move || {
+        if !resolved.is_current().map_err(io_err("append to", &named))? {
+            return Err(changed_meanwhile(&named));
+        }
+        open_append(&live, "append to", &named, &resolved.file)?
+            .write_all(added.as_bytes())
+            .map_err(io_err("append to", &named))
+    })
+    .await
+    .map_err(io_err("append to", path))??;
     Ok(FileOutcome::Appended {
         path: path.to_string(),
         bytes: content.len(),

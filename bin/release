@@ -28,6 +28,9 @@ since="$compare/v$current...HEAD"
 
 changes=$(git status --porcelain)
 [ -z "$changes" ] || fail "the working tree is not clean:"$'\n'"$changes"
+[ -n "$(git tag --list "v$current")" ] || fail "there is no tag v$current here, and $next would skip it." \
+  "Run 'git fetch --tags'; if it is still missing, $current was never released:" \
+  "tag it first (.claude/skills/release-cut/SKILL.md, step 4)"
 [ -z "$(git tag --list "v$next")" ] || fail "tag v$next exists already"
 [ ! -e "$page" ] || fail "$page exists already"
 [ "$(head -n 1 "$unreleased")" = "# Unreleased" ] || fail "$unreleased does not open with '# Unreleased'"

@@ -111,8 +111,13 @@ pub(super) fn render_file_error(e: &FileError) -> String {
             "`old` occurs at least {at_least} times in {path} — nothing was changed; add surrounding lines to `old` until it is unique, or pass replace_all=true"
         ),
         FileError::ChangedMeanwhile { .. } => {
-            format!("{e} — nothing was written; read it again, then retry")
+            format!(
+                "{e}, or now leads to another file — nothing was written; read it again, then retry"
+            )
         }
+        FileError::AccessNotKept { .. } => format!(
+            "{e} — nothing was changed, as the new file would not be open to the same users; make the change with the bash tool"
+        ),
         FileError::DirectoryNotEmpty { path } => format!(
             "{path} is a non-empty directory — nothing was deleted; pass recursive=true to delete it and everything under it"
         ),

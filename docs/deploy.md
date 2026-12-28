@@ -68,7 +68,7 @@ The same command with the release to go back to:
 curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash -s -- --upgrade --version X.Y.Z
 ```
 
-If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (the newest two are kept). [Restore](#backup-and-restore) that file, but run the command above in place of `systemctl start`. What was written since the upgrade is lost.
+If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (beside the real file if the path is a symlink; the newest two are kept). [Restore](#backup-and-restore) that file, with the command above where the steps say so. What was written since the upgrade is lost.
 
 ## 🩺 Verify / debug with curl
 
@@ -304,20 +304,22 @@ Losing it only forces a re-login and drops job history; nothing else depends on 
 sudo mcp-ssh backup /var/backups/mcp-ssh-$(date +%F).db   # while the server runs; never overwrites a file
 ```
 
-Use this, not `sqlite3` or `cp`, on a running server. If `MCP_SSH_DB` is set only in the service's env file, pass it: `sudo MCP_SSH_DB=… mcp-ssh backup …`.
+Use this, not `sqlite3` or `cp`, on a running server. To restore:
 
 ```bash
-sudo systemctl stop mcp-ssh
+sudo systemctl disable --now mcp-ssh
 # a leftover WAL would be replayed over the restored file
 sudo rm -f /var/lib/mcp-ssh/mcp-ssh.db-wal /var/lib/mcp-ssh/mcp-ssh.db-shm
 sudo install -m 600 /var/backups/mcp-ssh-2026-01-31.db /var/lib/mcp-ssh/mcp-ssh.db
 sudo chown --reference=/var/lib/mcp-ssh /var/lib/mcp-ssh/mcp-ssh.db
-sudo systemctl start mcp-ssh
-# the copy brings back logins revoked since it was made: end every login
-sudo mcp-ssh sessions --revoke
+# to roll back across a schema change, install the older release here (a disabled service stays stopped)
+# the copy brings back logins revoked since it was made: end every login before the start
+sudo mcp-ssh sessions --revoke && sudo systemctl enable --now mcp-ssh
 ```
 
-From the agent's own shell, `stop` would end the rest: put the commands in a script outside `/tmp` and start it with `sudo systemd-run --collect bash /path/to/script`.
+If `MCP_SSH_DB` is set only for the service (its env file, a drop-in), pass it to both commands, or they act on the default path: `sudo MCP_SSH_DB=… mcp-ssh sessions --revoke`.
+
+From the agent's own shell, the first command would end the rest: put the commands in a script outside `/tmp` and start it with `sudo systemd-run --collect bash /path/to/script`. If a step fails the server stays down, so have another way in.
 
 ## ⚠️ Hardening checklist
 

@@ -180,8 +180,8 @@ async fn the_mode_and_a_symlink_survive() {
     assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o777, 0o750);
 }
 
-/// Another agent's change made after the read is never overwritten — whether it
-/// wrote in place, replaced the file, pointed the link elsewhere or deleted it.
+/// A change from outside made after the read is never overwritten — whether it wrote
+/// in place, replaced the file, pointed the link elsewhere or deleted it.
 #[tokio::test]
 async fn a_file_changed_since_it_was_read_is_not_overwritten() {
     type Change = fn(&Path);
@@ -209,12 +209,16 @@ async fn a_file_changed_since_it_was_read_is_not_overwritten() {
         std::os::unix::fs::symlink("a", &link).unwrap();
         let link = link.to_str().unwrap();
         let guards = FileGuards::default();
-        let (_, read_from) = open_regular(&guards.live, "edit", link).await.unwrap();
+        let target = guards.hold_target("edit", link).await.unwrap();
+        let (_, read_from) = open_regular(&guards.live, "edit", link, &target.resolved.file)
+            .await
+            .unwrap();
         // The kernel stamps times with a clock that ticks every few ms.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         change(dir.path());
+        let files = || ["a", "b"].map(|f| std::fs::read_to_string(dir.path().join(f)).ok());
+        let theirs = files();
 
-        let target = guards.hold_target("edit", link).await.unwrap();
         let err = replace(&guards.live, &target, "mine", Some(&read_from))
             .await
             .unwrap_err();
@@ -222,14 +226,10 @@ async fn a_file_changed_since_it_was_read_is_not_overwritten() {
             matches!(err, FileError::ChangedMeanwhile { .. }),
             "{name}: {err:?}"
         );
+        assert_eq!(files(), theirs, "{name}");
         for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let path = entry.unwrap().path();
-            assert!(
-                !path.to_str().unwrap().ends_with(".tmp"),
-                "{name}: temp left"
-            );
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            assert_ne!(text, "mine", "{name}: {}", path.display());
+            let file = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!file.ends_with(".tmp"), "{name}: {file} left");
         }
     }
 }

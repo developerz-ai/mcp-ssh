@@ -71,6 +71,37 @@ wait_healthy() {
   done
 }
 
+# The same, just after a (re)start; shows the server's log if it does not come up.
+came_up() {
+  if wait_healthy 15; then return 0; fi
+  echo "--- journalctl -u mcp-ssh"
+  journalctl -u mcp-ssh -o cat --no-pager -n 15
+  echo "---"
+  return 1
+}
+
+# A variable as the service gets it: the env files win over Environment=.
+service_env() { # name
+  {
+    systemctl show -p Environment --value mcp-ssh | tr ' ' '\n'
+    systemctl show -p EnvironmentFiles --value mcp-ssh | sed 's/ (ignore_errors=.*//' \
+      | xargs -rd '\n' grep -hs '' || true
+  } | sed -nE "s/^[[:space:]\"']*$1=[\"']?([^\"']*[^\"'[:space:]])[\"']?[[:space:]]*\$/\\1/p" | tail -n1
+}
+
+# Where the server keeps its database, resolved as the server does. The real path:
+# SQLite keeps the write-ahead log beside that, not beside a symlink.
+database() {
+  local db conf
+  db="$(service_env MCP_SSH_DB)"
+  if [ -z "$db" ]; then
+    conf="$(service_env MCP_SSH_CONFIG)"
+    db="$(sed -nE "s/^[[:space:]]*db_path[[:space:]]*=[[:space:]]*[\"']([^\"']+).*/\\1/p" \
+      "${conf:-$CONF}" 2>/dev/null)" || true
+  fi
+  realpath -m "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"
+}
+
 # The part of --upgrade that restarts the service. It runs as
 # mcp-ssh-upgrade.service: the agent's shell lives in mcp-ssh.service's cgroup,
 # where the restart would kill it before it could check the result.
@@ -92,19 +123,14 @@ apply_upgrade() { # <work dir> <deb> <new version> <previous version>
   fi
   # A failed start is not the verdict yet: systemd keeps trying.
   systemctl restart mcp-ssh || true
-  if ! wait_healthy 30; then
-    echo "--- journalctl -u mcp-ssh"
-    journalctl -u mcp-ssh -o cat --no-pager -n 15
-    echo "---"
-    die "mcp-ssh $3 (was $4) is installed but does not answer /healthz; its log is above." \
-      "Fix that and run --upgrade again, or go back with --upgrade --version <release>"
-  fi
+  came_up || die "mcp-ssh $3 (was $4) is installed but does not answer /healthz; its log is above." \
+    "Fix that and run --upgrade again, or go back with --upgrade --version <release>"
   echo "mcp-ssh $3 is up (was $4)."
 }
 
 # Replace the installed package ($INSTALLED) with $DEB, in $WORK.
 upgrade() {
-  local new="${DEB_NAME#mcp-ssh_}" wait=(--wait) failed=false pid wal since
+  local new="${DEB_NAME#mcp-ssh_}" wait=(--wait) failed=false pid db since
   new="${new%_*}"
   # A restart ends every job, so not for nothing. A running binary that was
   # replaced on disk no longer reads as /usr/bin/mcp-ssh.
@@ -115,14 +141,14 @@ upgrade() {
     return
   fi
   # A release older than the database's schema refuses to start. Ask the new
-  # binary now, while the old one still serves, and about a copy: releases up to
-  # 2.2.0 can delete the live write-ahead log when they close the database.
-  wal="$(find "/proc/$pid/fd" -lname '*-wal' -printf '%l' -quit 2>/dev/null)" || true
-  if [ -n "$wal" ]; then
+  # binary now, before anything changes, and about a copy: releases up to 2.2.0
+  # can delete a running server's write-ahead log when they close the database.
+  db="$(database)"
+  if [ -f "$db" ]; then
     dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/mcp-ssh >"$WORK/mcp-ssh"
     chmod 700 "$WORK/mcp-ssh"
-    cp "${wal%-wal}" "$WORK/probe.db"
-    cp "$wal" "$WORK/probe.db-wal"
+    cp "$db" "$WORK/probe.db"
+    if [ -f "$db-wal" ]; then cp "$db-wal" "$WORK/probe.db-wal"; fi
     MCP_SSH_DB="$WORK/probe.db" "$WORK/mcp-ssh" sessions >"$WORK/probe" 2>&1 || true
     rm -f "$WORK"/probe.db*
   fi
@@ -133,7 +159,7 @@ upgrade() {
 
   {
     echo 'set -euo pipefail'
-    declare -f die wait_healthy apply_upgrade
+    declare -f die wait_healthy came_up apply_upgrade
     # shellcheck disable=SC2016 # expanded by the unit's shell
     echo 'apply_upgrade "$@"'
   } >"$WORK/apply.sh"
@@ -168,12 +194,12 @@ if "$UPGRADE"; then
       die "mcp-ssh is not installed here; install it first (run this without --upgrade)" ;;
   esac
   INSTALLED="${INSTALLED#* }"
-  [ -d /run/systemd/system ] || die "--upgrade needs systemd"
-  command -v ss >/dev/null || die "--upgrade needs 'ss': apt-get install iproute2"
 else
   { : >"$TTY"; } 2>/dev/null \
     || die "no terminal to ask for the login on; to upgrade unattended, pass --upgrade"
 fi
+[ -d /run/systemd/system ] || die "this needs systemd"
+command -v ss >/dev/null || die "this needs 'ss': apt-get install iproute2"
 
 echo "==> mcp-ssh installer"
 
@@ -296,11 +322,9 @@ systemctl restart mcp-ssh || true
 
 # 9. Verify on loopback.
 echo "==> Verifying …"
-if curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:1337/healthz >/dev/null; then
-  echo "✅ mcp-ssh is up on 127.0.0.1:1337 (running as $RUN_USER)."
-else
-  echo "⚠️  Service did not answer yet — check: journalctl -u mcp-ssh -e" >&2
-fi
+came_up || die "mcp-ssh is installed but does not answer /healthz; its log is above." \
+  "Fix that, then: systemctl restart mcp-ssh"
+echo "✅ mcp-ssh is up on 127.0.0.1:1337 (running as $RUN_USER)."
 
 cat <<EOF
 

@@ -1,15 +1,17 @@
 //! `move`: rename `src` to `dest`, never clobbering, never leaving stray
 //! directories from a move that was always going to fail, and falling back to
 //! copy+remove for a regular file across filesystems.
+use std::fs::Metadata;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
 use super::access::keep_access;
-use super::guards::FileGuards;
+use super::guards::{FileGuards, is_unchanged};
 use super::open::{open_regular, refuse_live, temp_sibling};
-use super::{FileError, FileOutcome, c_path, ensure_parent, io_err};
+use super::sys::{blocking, c_path};
+use super::{FileError, FileOutcome, ensure_parent, io_err};
 use crate::db::LiveFiles;
 
 pub async fn rename(guards: &FileGuards, src: &str, dest: &str) -> Result<FileOutcome, FileError> {
@@ -50,7 +52,9 @@ pub async fn rename(guards: &FileGuards, src: &str, dest: &str) -> Result<FileOu
         .hold([Path::new(src), Path::new(dest)])
         .await
         .map_err(io_err("move", src))?;
-    match rename_noreplace(src.into(), dest.into()).await {
+    let (from, to) = (PathBuf::from(src), PathBuf::from(dest));
+    let renamed = blocking(move || noreplace(&from, &to)).await;
+    match renamed.and_then(|renamed| renamed) {
         Ok(()) => {}
         // The pre-check above is advisory; this is the race-free refusal.
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => return Err(destination_exists(dest)),
@@ -85,30 +89,45 @@ async fn copy_across(live: &LiveFiles, src: &str, dest: &str) -> Result<(), File
             dest: dest.to_string(),
         });
     }
-    let (mut input, src_meta) = open_regular(live, "move", src).await?;
+    let (mut input, read) = open_regular(live, "move", src, Path::new(src)).await?;
     let (tmp, mut out) = temp_sibling(Path::new(dest), true)
         .await
         .map_err(io_err("move to", dest))?;
-    let copied = async {
-        tokio::io::copy(&mut input, &mut out).await?;
-        out.sync_all().await?;
-        keep_access(Path::new(src), &src_meta, &tmp).await?;
-        rename_noreplace(tmp.clone(), dest.into()).await
+    let moved = async {
+        tokio::io::copy(&mut input, &mut out)
+            .await
+            .map_err(io_err("move", src))?;
+        out.sync_all().await.map_err(io_err("move to", dest))?;
+        keep_access("move", src, Path::new(src), &read, &tmp).await?;
+        let (tmp, from, to) = (tmp.clone(), src.to_string(), dest.to_string());
+        blocking(move || settle(&tmp, &from, &to, &read))
+            .await
+            .map_err(io_err("move", src))?
     }
     .await;
-    if let Err(e) = copied {
+    if moved.is_err() {
         // Best effort: the error being reported is the copy's, not the cleanup's.
         let _ = fs::remove_file(&tmp).await;
-        return Err(match e.raw_os_error() {
-            Some(libc::EEXIST) => destination_exists(dest),
-            _ => io_err("move", src)(e),
+    }
+    moved
+}
+
+/// Put the copy `tmp` in place and remove `src`, if `src` is still what was `copied`:
+/// whatever was written to it since would be removed with it. Blocks, so that little
+/// can be written between that look and the removal.
+fn settle(tmp: &Path, src: &str, dest: &str, copied: &Metadata) -> Result<(), FileError> {
+    if !is_unchanged(Path::new(src), copied).map_err(io_err("move", src))? {
+        return Err(FileError::ChangedMeanwhile {
+            path: src.to_string(),
         });
     }
+    noreplace(tmp, Path::new(dest)).map_err(|e| match e.raw_os_error() {
+        Some(libc::EEXIST) => destination_exists(dest),
+        _ => io_err("move to", dest)(e),
+    })?;
     // `dest` now holds the full copy; a failure here leaves both — reported, so
     // the agent knows `src` still needs removing.
-    fs::remove_file(src)
-        .await
-        .map_err(io_err("remove the moved source", src))
+    std::fs::remove_file(src).map_err(io_err("remove the moved source", src))
 }
 
 /// Whether `dest` would land at or under the directory `src` (`mv a a/b`). The
@@ -137,52 +156,49 @@ async fn dest_inside(src: &Path, dest: &Path) -> bool {
 /// exists, atomically — no check-then-rename window. A filesystem without the
 /// flag (`EINVAL`) or a kernel/seccomp without the syscall (`ENOSYS`) falls back
 /// to check-then-rename: the race returns only there.
-async fn rename_noreplace(src: PathBuf, dest: PathBuf) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        let s = c_path(&src)?;
-        let d = c_path(&dest)?;
-        // SAFETY: `s` and `d` are valid NUL-terminated strings that outlive the
-        // call; AT_FDCWD makes relative paths resolve against the cwd, as rename(2).
-        let rc = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                s.as_ptr(),
-                libc::AT_FDCWD,
-                d.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EINVAL | libc::ENOSYS) => {
-                if std::fs::symlink_metadata(&dest).is_ok() {
-                    return Err(Error::from_raw_os_error(libc::EEXIST));
-                }
-                std::fs::rename(&src, &dest)
+fn noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let s = c_path(src)?;
+    let d = c_path(dest)?;
+    // SAFETY: `s` and `d` are valid NUL-terminated strings that outlive the
+    // call; AT_FDCWD makes relative paths resolve against the cwd, as rename(2).
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            s.as_ptr(),
+            libc::AT_FDCWD,
+            d.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS) => {
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(Error::from_raw_os_error(libc::EEXIST));
             }
-            _ => Err(err),
+            std::fs::rename(src, dest)
         }
-    })
-    .await
-    .map_err(Error::other)?
+        _ => Err(err),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::files::steps_tests;
     use crate::tools::files::tests::{get_acl, nobody_may_read, set_acl};
     use std::os::unix::fs::MetadataExt;
 
-    #[tokio::test]
-    async fn noreplace_refuses_an_existing_dest_with_eexist() {
+    #[test]
+    fn noreplace_refuses_an_existing_dest_with_eexist() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a"), dir.path().join("b"));
         std::fs::write(&a, "A").unwrap();
         std::fs::write(&b, "B").unwrap();
-        let err = rename_noreplace(a.clone(), b.clone()).await.unwrap_err();
+        let err = noreplace(&a, &b).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "B", "dest untouched");
         assert!(a.exists(), "src untouched");
@@ -242,6 +258,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_acl(&dest), Some(nobody_may_read()));
+    }
+
+    /// A copy takes time, and removes its source at the end: a line logged to it
+    /// meanwhile must be in the copy, or still in the source.
+    #[tokio::test]
+    async fn copy_across_never_removes_what_it_did_not_copy() {
+        use std::io::Write;
+        let mut refused = 0;
+        for step in 0..60 {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
+            std::fs::write(&src, "old\n").unwrap();
+            let live = LiveFiles::default();
+            let copy = copy_across(&live, src.to_str().unwrap(), dest.to_str().unwrap());
+            let mut copy = std::pin::pin!(copy);
+            if steps_tests::advance(copy.as_mut(), step).is_some() {
+                break;
+            }
+            let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&src) else {
+                continue; // Already moved.
+            };
+            log.write_all(b"new\n").unwrap();
+            let outcome = copy.await;
+            let at = if outcome.is_ok() { &dest } else { &src };
+            let text = std::fs::read_to_string(at).unwrap();
+            assert_eq!(text, "old\nnew\n", "logged at step {step}: {outcome:?}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            refused += usize::from(outcome.is_err());
+        }
+        assert!(refused > 0);
+    }
+
+    /// A deploy that repoints the destination's directory midway costs no temp file.
+    #[tokio::test]
+    async fn copy_across_cleans_up_where_its_temp_file_is() {
+        for step in 0..60 {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            let point = |release: &str| {
+                std::os::unix::fs::symlink(release, at("next")).unwrap();
+                std::fs::rename(at("next"), at("current")).unwrap();
+            };
+            std::fs::create_dir(at("r1")).unwrap();
+            std::fs::create_dir(at("r2")).unwrap();
+            std::fs::write(at("src"), "x").unwrap();
+            point("r1");
+            let (live, src, dest) = (LiveFiles::default(), at("src"), at("current/dest"));
+            let copy = copy_across(&live, src.to_str().unwrap(), dest.to_str().unwrap());
+            let mut copy = std::pin::pin!(copy);
+            if steps_tests::advance(copy.as_mut(), step).is_some() {
+                break;
+            }
+            point("r2");
+            let outcome = copy.await;
+            for release in ["r1", "r2"] {
+                for entry in std::fs::read_dir(at(release)).unwrap() {
+                    let file = entry.unwrap().file_name();
+                    assert_eq!(file, "dest", "step {step}: {outcome:?}");
+                }
+            }
+        }
     }
 
     /// A copy reads its source in this process: never the live database.

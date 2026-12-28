@@ -21,22 +21,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Where a set of variables says the server is: MCP_SSH_URL, else the address `serve` binds.
-target() {
-  local bind=${MCP_SSH_BIND:-127.0.0.1:1337}
-  if [ -n "${MCP_SSH_URL:-}" ]; then
-    echo "$MCP_SSH_URL"
-  elif [ -n "${MCP_SSH_BIND:-}${MCP_SSH_PORT:-}" ]; then
-    echo "http://${bind%:*}:${MCP_SSH_PORT:-${bind##*:}}"
-  fi
-}
-
-# Asked before .env is read, so its URL cannot send a login meant for an explicit bind elsewhere.
-BASE=$(target)
+# A bind or port already set says where the server is, so .env's URL must not send the login
+# elsewhere: set to nothing, it wins over .env.
+[ -z "${MCP_SSH_BIND:-}${MCP_SSH_PORT:-}" ] || : "${MCP_SSH_URL=}"
 # shellcheck source=/dev/null
 . bin/env.sh
-BASE=${BASE:-$(target)}
-BASE=${BASE:-http://127.0.0.1:1337}
+
+BASE=${MCP_SSH_URL:-}
+if [ -z "$BASE" ]; then
+  # The address `serve` listens on: MCP_SSH_PORT replaces only the port of the bind.
+  bind=${MCP_SSH_BIND:-127.0.0.1:1337}
+  host=${bind%:*}
+  # Every interface: no address to connect to, and a `Host` the server refuses.
+  case "$host" in 0.0.0.0 | '[::]') host=127.0.0.1 ;; esac
+  BASE="http://$host:${MCP_SSH_PORT:-${bind##*:}}"
+fi
 
 : "${MCP_SSH_USER:?set MCP_SSH_USER (or put it in .env)}"
 : "${MCP_SSH_PASS:?set MCP_SSH_PASS (or put it in .env)}"

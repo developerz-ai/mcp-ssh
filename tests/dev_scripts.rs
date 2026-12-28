@@ -765,31 +765,44 @@ fn mcp_token_reads_dotenv_for_what_the_environment_leaves_out() {
 }
 
 /// The bind and port name the server too: an explicit one is not redirected by `.env`'s URL,
-/// which would send the explicit password to another host.
+/// which would send the explicit password to another host. The address is put together as `serve`
+/// does it: MCP_SSH_PORT replaces the port of the bind address, wherever each was set.
 #[test]
-fn mcp_token_targets_the_bind_the_server_was_given() {
-    let login = "MCP_SSH_USER=u\nMCP_SSH_PASS=p\n";
+fn mcp_token_targets_the_address_the_server_listens_on() {
+    let (bind, port) = ("MCP_SSH_BIND", "MCP_SSH_PORT");
+    let far = "MCP_SSH_URL=http://file.example:1\nMCP_SSH_BIND=127.0.0.2:7\n";
     for (dotenv, env, base) in [
+        ("", &[][..], "http://127.0.0.1:1337"),
+        ("", &[(port, "8")], "http://127.0.0.1:8"),
+        ("MCP_SSH_BIND=127.0.0.2:7\n", &[], "http://127.0.0.2:7"),
         (
-            OTHER_ENV,
-            Some(("MCP_SSH_BIND", "127.0.0.1:8")),
-            "http://127.0.0.1:8",
-        ),
-        (OTHER_ENV, Some(("MCP_SSH_PORT", "8")), "http://127.0.0.1:8"),
-        (login, None, "http://127.0.0.1:1337"),
-        (
-            &format!("{login}MCP_SSH_BIND=127.0.0.2:7\n"),
-            None,
-            "http://127.0.0.2:7",
-        ),
-        // `serve` takes the port of the bind address from MCP_SSH_PORT.
-        (
-            &format!("{login}MCP_SSH_BIND=127.0.0.2:7\nMCP_SSH_PORT=8\n"),
-            None,
+            "MCP_SSH_BIND=127.0.0.2:7\nMCP_SSH_PORT=8\n",
+            &[],
             "http://127.0.0.2:8",
         ),
+        (
+            "MCP_SSH_PORT=9\n",
+            &[(bind, "127.0.0.3:8")],
+            "http://127.0.0.3:8",
+        ),
+        (far, &[(bind, "127.0.0.3:8")], "http://127.0.0.3:8"),
+        (far, &[(port, "8")], "http://127.0.0.2:8"),
+        (
+            far,
+            &[(bind, "127.0.0.3:8"), (port, "9")],
+            "http://127.0.0.3:9",
+        ),
+        // Every interface: nothing to connect to, and a `Host` the server refuses.
+        ("MCP_SSH_BIND=0.0.0.0:7\n", &[], "http://127.0.0.1:7"),
+        (
+            "MCP_SSH_BIND=[::]:7\n",
+            &[(port, "8")],
+            "http://127.0.0.1:8",
+        ),
+        ("MCP_SSH_BIND=[::1]:7\n", &[], "http://[::1]:7"),
     ] {
-        let (_, argv, _) = mint(dotenv, env.as_slice());
+        let dotenv = format!("MCP_SSH_USER=u\nMCP_SSH_PASS=p\n{dotenv}");
+        let (_, argv, _) = mint(&dotenv, env);
         assert_target(&argv, base);
     }
 }
@@ -811,6 +824,27 @@ fn mcp_token_names_its_client_and_keeps_secrets_off_the_command_line() {
         .strip_prefix("file-pass")
         .expect("password first");
     assert!(verifier.len() >= 43, "no verifier on stdin: {stdin:?}");
+}
+
+/// The server puts MCP_SSH_PORT over the port of the bind address, so `.env`'s must not reach it
+/// when only the bind was given: bin/mcp-token would look for the server elsewhere.
+#[test]
+fn dev_keeps_the_port_of_an_explicit_bind() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.repo.join(".env"), "MCP_SSH_PORT=9\n").unwrap();
+    fs::write(
+        sandbox.stub_dir.join("cargo"),
+        "#!/bin/sh\necho \"$MCP_SSH_BIND|$MCP_SSH_PORT\"\n",
+    )
+    .unwrap();
+    for (env, seen) in [
+        (&[("MCP_SSH_BIND", "127.0.0.3:8")][..], "127.0.0.3:8|\n"),
+        (&[], "|9\n"),
+    ] {
+        let output = sandbox.run_path("bin/dev", env);
+        assert_status(&output, 0);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), seen);
+    }
 }
 
 #[test]
@@ -860,7 +894,7 @@ fn successors() -> [String; 3] {
     ]
 }
 
-/// A committed checkout to release from: this repository's own Cargo and changelog files, so the
+/// A committed checkout to release from, its current version tagged: this repository's own Cargo and changelog files, so the
 /// script is tested on what it will edit, with `notes` as the unreleased page.
 fn release_sandbox(notes: &str) -> Sandbox {
     let sandbox = Sandbox::new();
@@ -872,6 +906,7 @@ fn release_sandbox(notes: &str) -> Sandbox {
     git(&sandbox.repo, &["init", "-q"]);
     git(&sandbox.repo, &["add", "-A"]);
     git(&sandbox.repo, &["commit", "-qm", "fixture"]);
+    git(&sandbox.repo, &["tag", &format!("v{CURRENT}")]);
     sandbox
 }
 
@@ -964,7 +999,10 @@ fn release_prepares_each_valid_next_version_and_commits_nothing() {
         assert!(String::from_utf8_lossy(&output.stdout).contains(&line));
 
         assert_eq!(git(&sandbox.repo, &["rev-list", "--count", "HEAD"]), "1\n");
-        assert_eq!(git(&sandbox.repo, &["tag", "--list"]), "");
+        assert_eq!(
+            git(&sandbox.repo, &["tag", "--list"]),
+            format!("v{CURRENT}\n")
+        );
         assert_eq!(git(&sandbox.repo, &["diff", "--cached", "--name-only"]), "");
     }
 }
@@ -1061,6 +1099,13 @@ fn release_refuses_and_changes_nothing() {
         &[&minor],
         "has no summary",
     );
+
+    // Stamped but never tagged, the current version would be skipped for good.
+    let untagged = release_sandbox(NOTES);
+    git(&untagged.repo, &["tag", "-d", &format!("v{CURRENT}")]);
+    refuses(&untagged, &[&minor], &format!("no tag v{CURRENT}"));
+    refuses(&untagged, &[&minor], "git fetch --tags");
+    refuses(&untagged, &[&minor], ".claude/skills/release-cut/SKILL.md");
 
     let written = release_sandbox(NOTES);
     fs::write(

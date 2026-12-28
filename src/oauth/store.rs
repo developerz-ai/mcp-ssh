@@ -13,6 +13,7 @@
 //! its own, in `src/admin/sessions.rs`). A database failure is logged
 //! here (the rusqlite error only — never a token) and surfaces as a distinct error,
 //! so an outage is a 503 with a journal line, not an "invalid token".
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -50,7 +51,8 @@ pub const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// again after this long.
 pub const FAMILY_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 /// A registered client with no live token is dropped once it is this old, counted
-/// from its registration or the last revocation that logged it out.
+/// from its registration, the last revocation that logged it out, or a login approved
+/// when it was about to be dropped.
 pub const CLIENT_GRACE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The RFC 6749 §5.2 wire error codes the grant paths emit. `Display` renders the
 /// exact wire string.
@@ -108,7 +110,9 @@ impl std::fmt::Debug for Tokens {
 #[derive(Debug)]
 pub struct Store {
     consents: Pending<ConsentRequest>,
-    codes: Pending<Approval>,
+    /// Touched only inside a [`Db::call`]. Those run one at a time, so issuing a code,
+    /// redeeming it, and dropping a client to make room for another never interleave.
+    codes: Arc<Pending<Approval>>,
     db: Db,
 }
 
@@ -116,7 +120,7 @@ impl Store {
     pub fn new(db: Db) -> Self {
         Self {
             consents: Pending::new(CONSENT_TTL, PENDING_CAP),
-            codes: Pending::new(CODE_TTL, PENDING_CAP),
+            codes: Arc::new(Pending::new(CODE_TTL, PENDING_CAP)),
             db,
         }
     }

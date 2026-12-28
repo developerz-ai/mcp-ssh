@@ -240,7 +240,7 @@ async fn find_maps_rows_back_onto_job_state() {
 
     let found = repo.find(&failed).await.unwrap().expect("row exists");
     assert!(matches!(&found.state, JobState::Failed { error } if error == "boom"));
-    assert_eq!(found.tail, "", "an unreadable log leaves an empty tail");
+    assert_eq!(found.tail, None, "an unreadable log leaves no tail");
     assert!(repo.find(&JobId::from("ghost")).await.unwrap().is_none());
 }
 

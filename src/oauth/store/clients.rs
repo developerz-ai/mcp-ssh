@@ -1,8 +1,11 @@
 //! Registered clients: `/register` binds a `client_id` to the redirect URIs it
 //! may receive auth codes at, and `/authorize` checks that binding.
+use std::collections::HashSet;
+
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use super::{RegisterError, Store, StoreUnavailable, unavailable};
+use super::codes::Approval;
+use super::{CLIENT_GRACE, CODE_TTL, RegisterError, Store, StoreUnavailable, secs, unavailable};
 use crate::agent::ClientName;
 use crate::db::now_unix;
 use crate::oauth::redirect::redirect_matches;
@@ -27,6 +30,7 @@ impl Store {
         let uris = redirect_uris.to_vec();
         let name = name.map(|n| n.as_str().to_string());
         let now = now_unix();
+        let codes = self.codes.clone();
         let registered = self
             .db
             .call(move |conn| {
@@ -36,8 +40,11 @@ impl Store {
                     tx.query_row("SELECT COUNT(DISTINCT client_id) FROM clients", [], |r| {
                         r.get(0)
                     })?;
-                if clients >= MAX_CLIENTS && !drop_an_unused_client(&tx, now)? {
-                    return Ok(false);
+                if clients >= MAX_CLIENTS {
+                    let approved = codes.blocking_collect(|a: &Approval| a.client_id().to_owned());
+                    if !drop_an_unused_client(&tx, &approved, now)? {
+                        return Ok(false);
+                    }
                 }
                 for uri in &uris {
                     tx.execute(
@@ -92,19 +99,46 @@ impl Store {
 
 /// Make room for a new client by dropping one that holds no live token: never-used
 /// ones first, then the oldest — so a flood of junk registrations displaces itself,
-/// not the clients agents log in with. `rowid` orders those of the same second. False
-/// when every client is logged in.
-fn drop_an_unused_client(tx: &Transaction, now: i64) -> rusqlite::Result<bool> {
-    let dropped = tx.execute(
-        "DELETE FROM clients WHERE client_id = ( \
-             SELECT client_id FROM clients WHERE client_id NOT IN ( \
-                 SELECT client_id FROM access_tokens WHERE expires_unix > ?1 \
-                 UNION SELECT client_id FROM refresh_tokens WHERE expires_unix > ?1) \
-             GROUP BY client_id \
-             ORDER BY MAX(last_used_unix) NULLS FIRST, MIN(created_unix), MIN(rowid) LIMIT 1)",
-        [now],
+/// not the clients agents log in with. `rowid` orders those of the same second.
+///
+/// A client in `approved` stays: its login has a code, which took the password. An open
+/// login page counts for nothing, since anyone can open one for a client of their own.
+/// False when that leaves none to drop.
+fn drop_an_unused_client(
+    tx: &Transaction,
+    approved: &HashSet<String>,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare(
+        "SELECT client_id FROM clients WHERE client_id NOT IN ( \
+             SELECT client_id FROM access_tokens WHERE expires_unix > ?1 \
+             UNION SELECT client_id FROM refresh_tokens WHERE expires_unix > ?1) \
+         GROUP BY client_id \
+         ORDER BY MAX(last_used_unix) NULLS FIRST, MIN(created_unix), MIN(rowid)",
     )?;
-    Ok(dropped > 0)
+    for client_id in stmt.query_map([now], |r| r.get::<_, String>(0))? {
+        let client_id = client_id?;
+        if !approved.contains(&client_id) {
+            tx.execute("DELETE FROM clients WHERE client_id = ?1", [client_id])?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Renew a registration the stale-client sweep could drop before a code issued now
+/// expires: the sweep looks for live tokens, and a login has none until it is redeemed.
+pub(super) fn keep_until_redeemed(
+    conn: &Connection,
+    client_id: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let due = now.saturating_sub(secs(CLIENT_GRACE) - secs(CODE_TTL));
+    conn.execute(
+        "UPDATE clients SET created_unix = ?1 WHERE client_id = ?2 AND created_unix <= ?3",
+        (now, client_id, due),
+    )?;
+    Ok(())
 }
 
 /// When `client_id`'s registration took effect; `None` if it isn't registered. A

@@ -44,12 +44,16 @@ expect_running() { # version, path of its binary
   cmp -s "/proc/$(prop MainPID)/exe" "$2" || fail "the running binary is not the one from $1"
 }
 
-# What an upgrade and a rollback must keep: the settings, and the login from before.
-expect_kept() {
+expect_settings_kept() {
   [ "$(settings)" = "$settings_before" ] \
     || fail "settings changed: $(diff <(echo "$settings_before") <(settings))"
+}
+
+login() { TOKEN="$(MCP_SSH_URL="$BASE" /src/bin/mcp-token)" || fail "could not log in"; }
+
+expect_login_kept() {
   # shellcheck disable=SC2016 # the server's shell does the arithmetic
-  agent_bash 'echo kept-$((40+2))' | grep -q kept-42 || fail "the login from before was lost"
+  agent_bash check 'echo kept-$((40+2))' | grep -q kept-42 || fail "the login from before was lost"
 }
 
 expect_refusal() { # words the installer must say, installer arguments...
@@ -72,8 +76,7 @@ interactive_install() { # installer arguments...
     answer 'Confirm password: ' "$MCP_SSH_PASS"
     answer 'as which user?' ''
     answer 'Public hostname' ssh.example.com
-  } | script -qefc "bash /src/deploy/install.sh $*" /tmp/install.log >/dev/null \
-    || { cat /tmp/install.log; fail "interactive install"; }
+  } | script -qefc "bash /src/deploy/install.sh $*" /tmp/install.log >/dev/null
 }
 
 answer() { # prompt, answer
@@ -90,14 +93,14 @@ mcp() {
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' "$@"
 }
 
-agent_bash() { # command
+agent_bash() { # title, command
   local sid
   sid="$(mcp -D - -o /dev/null \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"systemd","version":"0"}}}' \
     | tr -d '\r' | sed -n 's/^mcp-session-id: *//Ip')"
   mcp -H "mcp-session-id: $sid" -o /dev/null -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-  jq -cn --arg cmd "$1" \
-    '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"bash",arguments:{cmd:$cmd,timeout:60}}}' \
+  jq -cn --arg title "$1" --arg cmd "$2" \
+    '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"bash",arguments:{$title,$cmd,timeout:60}}}' \
     | mcp -H "mcp-session-id: $sid" -d @-
 }
 
@@ -160,7 +163,7 @@ step "--upgrade refuses a host without mcp-ssh"
 expect_refusal "not installed here" --upgrade
 
 step "fresh install of the built .deb, answering the installer's prompts"
-interactive_install
+interactive_install || fail "install: $(cat /tmp/install.log)"
 grep -q 'mcp-ssh is up' /tmp/install.log || fail "the installer did not report the service up"
 expect_running 9.0.0-1 /tmp/new-binary
 [ "$(prop Type) $(prop User) $(prop NRestarts)" = "notify mcp-ssh 0" ] || fail "unit: $(systemctl show mcp-ssh)"
@@ -183,19 +186,29 @@ kill -TERM "$(prop MainPID)"
 for _ in $(seq 20); do [ "$(prop NRestarts)" = 1 ] || break; sleep 1; done
 { [ "$(prop NRestarts)" = 2 ] && healthy 10; } || fail "a terminated server stayed down"
 
-step "installing the published $OLDEST and customising it"
+step "an install fails, with the reason, when another server answers on its port"
 systemctl disable -q --now mcp-ssh
 apt-get purge -qq mcp-ssh >/dev/null
 rm -rf /etc/mcp-ssh "$STATE" /{etc,run}/systemd/system/mcp-ssh.service.d
 systemctl daemon-reload
-interactive_install --version "$OLDEST"
+systemd-run -q --unit=squatter --setenv=MCP_SSH_USER=x --setenv=MCP_SSH_PASS=x \
+  --setenv=MCP_SSH_DB=/tmp/squatter.db --setenv=MCP_SSH_JOB_DIR=/tmp/squatter \
+  "/tmp/$latest/usr/bin/mcp-ssh" serve
+healthy 10 || fail "the other server does not answer"
+if interactive_install --version "$OLDEST"; then fail "reported another server as ours: $(cat /tmp/install.log)"; fi
+grep -q 'does not answer /healthz' /tmp/install.log || fail "install: $(cat /tmp/install.log)"
+grep -q 'Address already in use' /tmp/install.log || fail "the installer hid the reason: $(cat /tmp/install.log)"
+systemctl stop squatter
+
+step "installing the published $OLDEST and customising it"
+interactive_install --version "$OLDEST" || fail "install: $(cat /tmp/install.log)"
 echo 'MCP_SSH_PORT=1400' >>/etc/mcp-ssh/mcp-ssh.env
 printf '[Service]\nEnvironment=RUST_LOG=info\n' >/etc/systemd/system/mcp-ssh.service.d/20-operator.conf
 systemctl daemon-reload
 systemctl restart mcp-ssh
 BASE=http://127.0.0.1:1400
 expect_running "$OLDEST-1" "/tmp/$OLDEST/usr/bin/mcp-ssh"
-TOKEN="$(MCP_SSH_URL="$BASE" /src/bin/mcp-token)"
+login
 settings_before="$(settings)"
 
 step "a download that does not match SHA256SUMS is refused"
@@ -213,7 +226,8 @@ rmdir "$STATE/mcp-ssh.db.v5.bak"
 # looks, which then has nothing to do. Either way the new version runs.
 out="$(installer --upgrade 2>&1)" || fail "upgrade: $out"
 expect_running 9.0.0-1 /tmp/new-binary
-expect_kept
+expect_settings_kept
+expect_login_kept
 
 step "--upgrade with nothing new does not restart the server"
 pid="$(prop MainPID)"
@@ -222,29 +236,56 @@ installer --upgrade | grep -q 'Nothing to do' || fail "re-ran an upgrade to the 
 
 step "rolling back to $OLDEST: refused until its database is restored"
 expect_refusal "can't open the database" --upgrade --version "$OLDEST"
-# As in docs/deploy.md.
 systemctl stop mcp-ssh
+expect_refusal "can't open the database" --upgrade --version "$OLDEST"
+# The same with the database elsewhere, named in each place the server looks.
+mv "$STATE/mcp-ssh.db" "$STATE/moved.db"
+dropin=/run/systemd/system/mcp-ssh.service.d/db.conf
+mkdir -p "${dropin%/*}"
+printf "db_path = '%s'\n" "$STATE/moved.db" >/tmp/moved.toml
+printf '# MCP_SSH_DB=/nowhere\nMCP_SSH_DB="%s"\n' "$STATE/moved.db" >/tmp/moved.env
+for setting in "Environment=MCP_SSH_DB=$STATE/moved.db" "Environment=MCP_SSH_CONFIG=/tmp/moved.toml" \
+  "Environment=MCP_SSH_DB=/nowhere\nEnvironmentFile=/tmp/moved.env"; do
+  printf '[Service]\n%b\n' "$setting" >"$dropin"
+  systemctl daemon-reload
+  expect_refusal "can't open the database" --upgrade --version "$OLDEST"
+done
+rm "$dropin"
+systemctl daemon-reload
+
+step "rolling back to $OLDEST as in docs/deploy.md: no login from the snapshot survives"
+systemctl disable -q --now mcp-ssh
 rm -f "$STATE"/mcp-ssh.db-wal "$STATE"/mcp-ssh.db-shm
 install -m 600 "$STATE/mcp-ssh.db.v5.bak" "$STATE/mcp-ssh.db"
 chown --reference="$STATE" "$STATE/mcp-ssh.db"
-installer --upgrade --version "$OLDEST" | grep -qF "mcp-ssh $OLDEST-1 is up (was 9.0.0-1)" || fail "rollback"
+installer --upgrade --version "$OLDEST" | grep -q 'stopped and disabled' || fail "rollback"
+[ "$(prop ActiveState)" = inactive ] || fail "the rollback started the server before the logins were ended"
+mcp-ssh sessions --revoke | grep -qE 'revoked [1-9]' || fail "no login to end in the snapshot"
+[ -z "$(find "$STATE" ! -user mcp-ssh)" ] || fail "left files the server can't write: $(ls -la "$STATE")"
+systemctl enable -q --now mcp-ssh
 expect_running "$OLDEST-1" "/tmp/$OLDEST/usr/bin/mcp-ssh"
 [ "$(prop Type) $(prop WatchdogUSec)" = "simple 0" ] || fail "the rollback kept the new unit"
-expect_kept
+expect_settings_kept
+[ "$(mcp -o /dev/null -w '%{http_code}' -d '{}' 2>/dev/null || true)" = 401 ] || fail "a login from the snapshot still works"
+login
 
 step "upgrading to the latest release, $latest"
 installer --upgrade --version "$latest" | grep -qF "mcp-ssh $latest-1 is up" || fail "upgrade"
 
 step "upgrading from inside, through the bash tool"
-out="$(agent_bash "curl -fsSL $INSTALL_URL | sudo bash -s -- --upgrade")"
+out="$(agent_bash upgrade "curl -fsSL $INSTALL_URL | sudo bash -s -- --upgrade")"
 grep -q 'mcp-ssh-upgrade.service' <<<"$out" || fail "the agent was told: $out"
+reported() { journalctl -u mcp-ssh-upgrade -o cat | grep -qF "mcp-ssh 9.0.0-1 is up (was $latest-1)"; }
 for _ in $(seq 90); do
-  journalctl -u mcp-ssh-upgrade -o cat | grep -qF "mcp-ssh 9.0.0-1 is up (was $latest-1)" && break
+  if reported; then break; fi
   sleep 1
 done
+reported || fail "mcp-ssh-upgrade.service never reported the new version up"
 expect_running 9.0.0-1 /tmp/new-binary
-expect_kept
-mcp-ssh jobs --all | grep -q exited || fail "the job that ran the upgrade is not on record"
+expect_settings_kept
+expect_login_kept
+mcp-ssh jobs --all | grep -qE '^upgrade-[0-9-]+ +exited +0 ' \
+  || fail "the job that ran the upgrade is not on record as done: $(mcp-ssh jobs --all)"
 
 step "a stopped and disabled service stays so"
 systemctl disable -q --now mcp-ssh

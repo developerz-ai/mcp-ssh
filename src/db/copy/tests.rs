@@ -310,6 +310,87 @@ async fn a_backup_never_overwrites() {
     assert_eq!(names(out.path()), ["dangling", "taken"], "nothing added");
 }
 
+/// Killed at any moment, a backup must not leave something at its name that is not
+/// one: whoever looks sees no file, or all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_gets_its_name_only_when_it_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("mcp-ssh.db")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    for i in 0..100 {
+        let dest = out.path().join(format!("{i}.db"));
+        let first_seen = std::thread::spawn({
+            let dest = dest.clone();
+            move || loop {
+                if let Ok(meta) = std::fs::metadata(&dest) {
+                    return meta.len();
+                }
+            }
+        });
+        db.backup(dest.clone()).await.unwrap();
+        let whole = std::fs::metadata(&dest).unwrap().len();
+        assert_eq!(first_seen.join().unwrap(), whole, "round {i}");
+    }
+    assert_eq!(names(out.path()).len(), 100, "no partial file left");
+}
+
+/// An upgrade deletes old snapshots by their name, so a backup may not carry one.
+#[tokio::test]
+async fn a_backup_is_refused_a_name_the_database_uses_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    // The operator may well name the directory by another path.
+    std::os::unix::fs::symlink(&state, dir.path().join("link")).unwrap();
+    let db = Db::open(&state.join("mcp-ssh.db")).unwrap();
+    let before = names(&state);
+
+    for name in [
+        "mcp-ssh.db.v42.bak",
+        "mcp-ssh.db.bak.partial",
+        "mcp-ssh.db.bak.partial-journal",
+        "mcp-ssh.db-journal",
+        "mcp-ssh.db-wal",
+    ] {
+        for dest in [state.join(name), dir.path().join("link").join(name)] {
+            let error = db.backup(dest.clone()).await.unwrap_err();
+            assert!(matches!(error, DbError::Reserved(_)), "{dest:?}: {error}");
+        }
+    }
+    assert_eq!(names(&state), before, "nothing written");
+
+    // Only these names, and only beside the database.
+    for dest in [
+        state.join("mcp-ssh.db.v42.bak.db"),
+        state.join("mcp-ssh.db.bak"),
+        state.join("other.db.v42.bak"),
+        dir.path().join("mcp-ssh.db.v42.bak"),
+    ] {
+        db.backup(dest.clone()).await.unwrap();
+        assert!(Db::open_existing(&dest).is_ok(), "{dest:?}");
+    }
+}
+
+/// The names to keep clear of are those beside the real file, where SQLite puts its
+/// own. A snapshot goes there too when the configured path is a symlink.
+#[tokio::test]
+async fn a_symlinked_database_has_its_snapshots_beside_the_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (real, conf) = (dir.path().join("real"), dir.path().join("conf"));
+    std::fs::create_dir(&real).unwrap();
+    std::fs::create_dir(&conf).unwrap();
+    unversioned(&real.join("state.db"));
+    let link = conf.join("mcp-ssh.db");
+    std::os::unix::fs::symlink(real.join("state.db"), &link).unwrap();
+
+    let db = Db::open(&link).unwrap();
+
+    assert_eq!(names(&conf), ["mcp-ssh.db"]);
+    assert!(real.join("state.db.v0.bak").exists());
+    let reserved = db.backup(real.join("state.db.v1.bak")).await;
+    assert!(matches!(reserved, Err(DbError::Reserved(_))));
+}
+
 /// A database damaged past its first pages opens, and fails the copy midway.
 #[tokio::test]
 async fn a_failed_backup_leaves_no_file() {
@@ -336,6 +417,18 @@ async fn a_failed_backup_leaves_no_file() {
 
     let nowhere = db.backup(out.path().join("missing/b.db")).await;
     assert!(matches!(nowhere, Err(DbError::Io(..))), "{nowhere:?}");
+}
+
+/// How link(2) answers on FAT (`EPERM`), and on network and FUSE mounts without it.
+#[test]
+fn a_filesystem_without_hard_links_is_named_as_the_reason() {
+    let dest = Path::new("/mnt/usb/b.db");
+    let refused = |errno| link_refused(dest)(Error::from_raw_os_error(errno));
+    for errno in [libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS] {
+        assert!(matches!(refused(errno), DbError::NoHardLinks(_)), "{errno}");
+    }
+    assert!(matches!(refused(libc::EEXIST), DbError::Exists(_)));
+    assert!(matches!(refused(libc::EIO), DbError::Io(..)));
 }
 
 /// Names SQLite gives a meaning of its own are still just file names here.

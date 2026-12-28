@@ -24,7 +24,7 @@ pub async fn edit(
     all: bool,
 ) -> Result<FileOutcome, FileError> {
     let target = guards.hold_target("edit", path).await?;
-    let (file, read_from) = open_regular(&guards.live, "edit", path).await?;
+    let (file, read_from) = open_regular(&guards.live, "edit", path, &target.resolved.file).await?;
     let text = read_text(file, path).await?;
     let replacements = text.matches(old).count();
     if replacements == 0 {

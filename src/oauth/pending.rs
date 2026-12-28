@@ -12,10 +12,13 @@ use tokio::{sync::Mutex, time::Instant};
 
 use super::secret::random_token;
 
+/// Each value under its key, with when it expires.
+type Entries<T> = HashMap<String, (T, Instant)>;
+
 pub struct Pending<T> {
     ttl: Duration,
     cap: usize,
-    entries: Mutex<HashMap<String, (T, Instant)>>,
+    entries: Mutex<Entries<T>>,
 }
 
 impl<T> std::fmt::Debug for Pending<T> {
@@ -41,8 +44,16 @@ impl<T> Pending<T> {
     /// swept first, so an abandoned value outlives its TTL only until the next insert;
     /// if `cap` live ones remain, the oldest makes room.
     pub async fn insert(&self, value: T) -> String {
+        self.insert_into(&mut *self.entries.lock().await, value)
+    }
+
+    /// [`Pending::insert`] from a blocking thread, such as a database call's.
+    pub fn blocking_insert(&self, value: T) -> String {
+        self.insert_into(&mut self.entries.blocking_lock(), value)
+    }
+
+    fn insert_into(&self, entries: &mut Entries<T>, value: T) -> String {
         let now = Instant::now();
-        let mut entries = self.entries.lock().await;
         entries.retain(|_, (_, expires)| *expires > now);
         if entries.len() >= self.cap {
             // One TTL for all, so the first to expire is the oldest.
@@ -59,14 +70,31 @@ impl<T> Pending<T> {
     /// Remove and return the value under `key` if it exists and is unexpired. A
     /// key works at most once, whatever the outcome.
     pub async fn take(&self, key: &str) -> Option<T> {
-        let (value, expires) = self.entries.lock().await.remove(key)?;
-        (expires > Instant::now()).then_some(value)
+        take_from(&mut *self.entries.lock().await, key)
+    }
+
+    /// [`Pending::take`] from a blocking thread.
+    pub fn blocking_take(&self, key: &str) -> Option<T> {
+        take_from(&mut self.entries.blocking_lock(), key)
+    }
+
+    /// What `read` finds in every unexpired value, from a blocking thread.
+    pub fn blocking_collect<R, C: FromIterator<R>>(&self, read: impl Fn(&T) -> R) -> C {
+        let now = Instant::now();
+        let entries = self.entries.blocking_lock();
+        let live = entries.values().filter(|(_, expires)| *expires > now);
+        live.map(|(value, _)| read(value)).collect()
     }
 
     #[cfg(test)]
     pub async fn len(&self) -> usize {
         self.entries.lock().await.len()
     }
+}
+
+fn take_from<T>(entries: &mut Entries<T>, key: &str) -> Option<T> {
+    let (value, expires) = entries.remove(key)?;
+    (expires > Instant::now()).then_some(value)
 }
 
 #[cfg(test)]

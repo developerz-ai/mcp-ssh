@@ -20,9 +20,11 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 mod copy;
+mod error;
 mod live;
 mod migrations;
 
+pub use error::DbError;
 pub use live::LiveFiles;
 use migrations::{SCHEMA_VERSION, migrate, user_version};
 
@@ -33,38 +35,6 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 4 MB, but one large write (an upgrade), or writes made while a backup reads, grow
 /// it past that, and without a limit the file keeps its largest size.
 const WAL_LIMIT_BYTES: i64 = 8 * 1024 * 1024;
-
-#[derive(Debug, thiserror::Error)]
-pub enum DbError {
-    #[error("database {0} does not exist (has the server been started?)")]
-    Missing(PathBuf),
-    #[error(
-        "database schema v{found} is newer than this binary supports (v{supported}); \
-         upgrade mcp-ssh, or to roll back follow \"Roll back\" in docs/deploy.md: \
-         copying the `.bak` snapshot over a database that still has its `-wal` corrupts it"
-    )]
-    NewerSchema { found: i64, supported: i64 },
-    #[error(
-        "database schema v{found} is older than this binary's (v{supported}); \
-         restart the server once to migrate it"
-    )]
-    OlderSchema { found: i64, supported: i64 },
-    #[error(
-        "database left unchanged at schema v{version}: no snapshot of it could be written \
-         before the upgrade; free disk space and start again, or go back to the previous release"
-    )]
-    Snapshot {
-        version: i64,
-        #[source]
-        cause: Box<DbError>,
-    },
-    #[error("{0} already exists and is never overwritten")]
-    Exists(PathBuf),
-    #[error("database file {0}: {1}")]
-    Io(PathBuf, #[source] std::io::Error),
-    #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
-}
 
 /// Handle to the shared SQLite connection. Cheap to clone (`Arc`).
 #[derive(Clone)]

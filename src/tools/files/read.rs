@@ -1,5 +1,6 @@
 //! `read`: a forward, line-cursored page of a regular file, bounded in lines,
 //! bytes, per-line bytes and wall-clock time.
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -33,7 +34,7 @@ pub async fn read(
     cursor: usize,
     limit: usize,
 ) -> Result<FileOutcome, FileError> {
-    let (file, _) = open_regular(&guards.live, "read", path).await?;
+    let (file, _) = open_regular(&guards.live, "read", path, Path::new(path)).await?;
     let limit = limit.clamp(1, MAX_READ_LINES);
     match tokio::time::timeout(READ_DEADLINE, scan(file, cursor, limit)).await {
         Ok(page) => page.map(FileOutcome::Read).map_err(io_err("read", path)),

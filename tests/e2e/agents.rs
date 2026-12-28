@@ -218,7 +218,8 @@ async fn revoking_one_agent_leaves_the_other_logged_in() {
 }
 
 /// A request whose headers were accepted before the revocation, and whose body came
-/// after it, does not run.
+/// after it, does not run. `Expect: 100-continue` tells the two apart: the server says
+/// `100 Continue` when it first reads the body, which is after it checked the token.
 #[tokio::test]
 async fn a_request_finished_after_a_revocation_is_refused() {
     let server = Server::start().await;
@@ -233,29 +234,38 @@ async fn a_request_finished_after_a_revocation_is_refused() {
         }
     })
     .to_string();
-    let open = async || {
+    let status = async |socket: &mut TcpStream| {
+        let mut line = [0; 12];
+        socket.read_exact(&mut line).await.unwrap();
+        String::from_utf8_lossy(&line).into_owned()
+    };
+    let open = async |token: &str| {
         let mut socket = TcpStream::connect(host).await.unwrap();
         let head = format!(
             "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
              Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
-             Content-Length: {}\r\n\r\n{}",
-            body.len(),
-            &body[..1]
+             Content-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+            body.len()
         );
         socket.write_all(head.as_bytes()).await.unwrap();
-        // Long enough for the server to have let the headers in.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        socket
+        let answer = status(&mut socket).await;
+        (socket, answer)
     };
     let finish = async |mut socket: TcpStream| {
-        socket.write_all(&body.as_bytes()[1..]).await.unwrap();
-        let mut status = [0; 12];
-        socket.read_exact(&mut status).await.unwrap();
-        String::from_utf8_lossy(&status).into_owned()
+        let mut rest_of_the_100 = [0; " Continue\r\n\r\n".len()];
+        socket.read_exact(&mut rest_of_the_100).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        status(&mut socket).await
     };
 
-    assert_eq!(finish(open().await).await, "HTTP/1.1 200", "a live token");
-    let late = open().await;
+    let (_, refused) = open("not-a-token").await;
+    assert_eq!(refused, "HTTP/1.1 401", "no 100 before the first check");
+    let (live, accepted) = open(&token).await;
+    assert_eq!(accepted, "HTTP/1.1 100");
+    assert_eq!(finish(live).await, "HTTP/1.1 200", "a live token");
+
+    let (late, accepted) = open(&token).await;
+    assert_eq!(accepted, "HTTP/1.1 100");
     admin(&server, &["sessions", "--revoke"]);
     assert_eq!(finish(late).await, "HTTP/1.1 401");
 }

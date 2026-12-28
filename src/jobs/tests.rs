@@ -47,7 +47,7 @@ async fn sql(store: &JobStore, batch: &'static str) {
 }
 
 /// Whether `waiting` has yet to return, after giving it a turn.
-async fn still_waiting(waiting: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+async fn still_waiting<T>(waiting: &mut (impl Future<Output = T> + Unpin)) -> bool {
     tokio::time::timeout(Duration::ZERO, waiting).await.is_err()
 }
 
@@ -1304,6 +1304,110 @@ async fn poll_surfaces_read_error_while_job_is_tracked() {
         store.poll(&id, None, None).await,
         Err(JobError::Log(_))
     ));
+}
+
+/// Poll `id` while this process tracks it, then again as one it only has the row of.
+async fn poll_both_ways(
+    store: &JobStore,
+    id: &JobId,
+    cursor: Option<u64>,
+) -> [Result<Option<(JobState, TailPage)>, JobError>; 2] {
+    let tracked = store.poll(id, cursor, Some(2)).await;
+    let job = store.jobs.lock().await.remove(id).expect("tracked");
+    let untracked = store.poll(id, cursor, Some(2)).await;
+    store.jobs.lock().await.insert(id.clone(), job);
+    [tracked, untracked]
+}
+
+/// A finished job whose log is gone is served from the tail saved in its row, the
+/// same whether or not this process still tracks it.
+#[tokio::test]
+async fn a_finished_job_whose_log_is_gone_is_served_its_saved_tail() {
+    let store = store_without_reaper();
+    let id = bg(&store, "seq 1 1000; exit 3").await;
+    let quiet = bg(&store, "true").await;
+    for id in [&id, &quiet] {
+        let job = tracked(&store, id).await;
+        supervisor_over(&job).await;
+    }
+    let (_, live) = store.poll(&id, None, Some(2)).await.unwrap().unwrap();
+    for id in [&id, &quiet] {
+        std::fs::remove_file(&tracked(&store, id).await.log_path).unwrap();
+    }
+
+    // A cursor from the live log lies past the end of the shorter tail, and reads as
+    // its end: the newest page again.
+    for cursor in [None, live.older] {
+        for polled in poll_both_ways(&store, &id, cursor).await {
+            let (state, page) = polled.unwrap().unwrap();
+            assert!(matches!(state, JobState::Exited { code: 3 }), "{state:?}");
+            assert_eq!(page.lines, ["999", "1000"], "{cursor:?}");
+            let older = store.poll(&id, page.older, Some(2)).await.unwrap().unwrap();
+            assert_eq!(older.1.lines, ["997", "998"], "the tail's own cursor");
+        }
+    }
+    // A tail was saved and it is empty: this job really printed nothing.
+    for polled in poll_both_ways(&store, &quiet, None).await {
+        let (state, page) = polled.unwrap().unwrap();
+        assert!(matches!(state, JobState::Exited { code: 0 }), "{state:?}");
+        assert!(page.lines.is_empty() && page.older.is_none(), "{page:?}");
+    }
+}
+
+/// With the log gone and no tail saved, polling is an error, never an empty page: a
+/// job still running, and one whose finish could not be written.
+#[tokio::test]
+async fn a_lost_log_with_no_saved_tail_is_an_error_not_an_empty_page() {
+    let store = store_without_reaper();
+    sql(
+        &store,
+        "CREATE TRIGGER full BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .await;
+    let running = bg(&store, "sleep 300").await;
+    let unsaved = bg(&store, "echo out; exit 3").await;
+    supervisor_over(&*tracked(&store, &unsaved).await).await;
+    for id in [&running, &unsaved] {
+        std::fs::remove_file(&tracked(&store, id).await.log_path).unwrap();
+        for polled in poll_both_ways(&store, id, None).await {
+            assert!(matches!(polled, Err(JobError::Log(_))), "{id}: {polled:?}");
+        }
+    }
+    store.kill(&running).await.unwrap();
+}
+
+/// A saved tail comes with the job's real end, even if the row still says `running`.
+#[tokio::test]
+async fn a_saved_tail_is_not_served_with_a_stale_running() {
+    let store = store_without_reaper();
+    sql(&store, REFUSE_STATUS).await;
+    let id = bg(&store, "echo out; exit 3").await;
+    let job = tracked(&store, &id).await;
+    supervisor_over(&job).await;
+    std::fs::remove_file(&job.log_path).unwrap();
+    let (state, page) = store.poll(&id, None, None).await.unwrap().unwrap();
+    assert!(matches!(state, JobState::Exited { code: 3 }), "{state:?}");
+    assert_eq!(page.lines, ["out"]);
+}
+
+/// A job the reaper evicts between a poll's lookup and its read is an unknown job,
+/// not a lost log. The poll is held up between the two by the job's state lock.
+#[tokio::test]
+async fn a_job_evicted_during_a_poll_is_unknown() {
+    let store = store_without_reaper();
+    let id = bg(&store, "echo out").await;
+    let job = tracked(&store, &id).await;
+    supervisor_over(&job).await;
+
+    let state = job.state.lock().await;
+    let mut polling = Box::pin(store.poll(&id, None, None));
+    assert!(still_waiting(&mut polling).await);
+    // As `reap_once` does: the row, the entry, then the log.
+    store.repo.delete(vec![id.clone()]).await.unwrap();
+    store.jobs.lock().await.remove(&id);
+    std::fs::remove_file(&job.log_path).unwrap();
+    drop(state);
+    assert!(polling.await.unwrap().is_none());
 }
 
 /// The supervisor wakes waiters before it writes the row. A poll in between must

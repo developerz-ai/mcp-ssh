@@ -11,7 +11,10 @@ pub async fn backup(dest: PathBuf) -> anyhow::Result<()> {
             println!("backed up the database to {}", dest.display());
             Ok(())
         }
-        Err(taken @ DbError::Exists(_)) => Err(NotDone(taken.to_string()).into()),
+        // The operator's to sort out with another destination, not a fault.
+        Err(refused @ (DbError::Exists(_) | DbError::Reserved(_) | DbError::NoHardLinks(_))) => {
+            Err(NotDone(refused.to_string()).into())
+        }
         Err(error) => Err(error.into()),
     }
 }

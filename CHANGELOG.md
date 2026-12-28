@@ -5,7 +5,7 @@ Every release in one line, newest first. The version links to its page, which sa
 A pull request with a user-visible change adds its line to [`docs/changelog/unreleased.md`](docs/changelog/unreleased.md). `bin/release` writes the lines here.
 
 - [Unreleased](docs/changelog/unreleased.md): merged, not in a release yet. [Diff](https://github.com/developerz-ai/mcp-ssh/compare/v2.3.0...HEAD)
-- [2.3.0](docs/changelog/2.3.0.md) (2026-12-28): Commands an agent runs can no longer read the server's password, revoking a login really ends it, agents can edit a file in place and wait for a job, and upgrades run unattended. [Diff](https://github.com/developerz-ai/mcp-ssh/compare/v2.2.0...v2.3.0)
+- [2.3.0](docs/changelog/2.3.0.md) (2026-12-28): Commands an agent runs no longer inherit the server's password, revoking a login also covers requests still being sent, agents can edit a file in place and wait for a job, and upgrades run unattended. [Diff](https://github.com/developerz-ai/mcp-ssh/compare/v2.2.0...v2.3.0)
 - [2.2.0](docs/changelog/2.2.0.md) (2026-11-14): Agents that share a host can now see each other. [Diff](https://github.com/developerz-ai/mcp-ssh/compare/v2.1.0...v2.2.0)
 - [2.1.0](docs/changelog/2.1.0.md) (2026-11-14): rmcp 3.9, and the follow-ups from the 2.0.0 audit. [Diff](https://github.com/developerz-ai/mcp-ssh/compare/v2.0.0...v2.1.0)
 - [2.0.0](docs/changelog/2.0.0.md) (2026-11-14): A major release: the fixes from the deep-dive audit — bounded output, real kills, hashed tokens and a consent-page login, safe file ops. [Diff](https://github.com/developerz-ai/mcp-ssh/compare/v1.4.0...v2.0.0)

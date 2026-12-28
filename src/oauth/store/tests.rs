@@ -173,13 +173,15 @@ async fn registering_the_same_uri_twice_is_one_binding() {
     assert_eq!(row_count(&store.db, "clients").await, 1);
 }
 
-/// Fill the client table to its cap with `c0`, `c1`, … registered at 1, 2, ….
+/// Fill the client table to its cap with `c0`, `c1`, … registered one a second up to
+/// now: recent, as a flood is, so that an approval has no reason to renew them.
 async fn fill_clients(db: &Db) {
-    db.call(|conn| {
+    let first = now_unix() - MAX_CLIENTS;
+    db.call(move |conn| {
         for i in 0..MAX_CLIENTS {
             conn.execute(
                 "INSERT INTO clients (client_id, redirect_uri, created_unix) VALUES (?1, 'https://a/cb', ?2)",
-                (format!("c{i}"), i + 1),
+                (format!("c{i}"), first + i),
             )?;
         }
         Ok(())
@@ -196,7 +198,7 @@ async fn is_registered(store: &Store, client_id: &str) -> bool {
 }
 
 /// `/register` is open to anyone, so junk registrations must not be able to keep a
-/// new client out until the weekly sweep: the oldest one nobody uses makes room.
+/// new client out until the sweep days later: the oldest one nobody uses makes room.
 #[tokio::test]
 async fn a_full_client_table_makes_room_by_dropping_the_oldest_unused_client() {
     let store = store();
@@ -234,8 +236,124 @@ async fn a_full_client_table_makes_room_by_dropping_the_oldest_unused_client() {
     }
 }
 
+/// An approved login is the operator's word, given with the password; someone else's
+/// registration must not undo it before the client redeems its code. An open login page
+/// is nobody's word, and protects nothing.
 #[tokio::test]
-async fn registration_is_refused_once_every_client_is_logged_in() {
+async fn a_full_client_table_never_drops_a_client_with_an_approved_login() {
+    let store = store();
+    fill_clients(&store.db).await;
+    let code = store.new_code(request("c0")).await.unwrap();
+    store.begin_consent(request("c1")).await;
+
+    for _ in 0..2 {
+        store
+            .register_client(&["https://a/cb".into()], None)
+            .await
+            .unwrap();
+    }
+
+    for (id, kept) in [("c0", true), ("c1", false), ("c2", false), ("c3", true)] {
+        assert_eq!(is_registered(&store, id).await, kept, "{id}");
+    }
+    assert!(store.redeem(&code, VERIFIER, CB, None).await.is_ok());
+}
+
+/// Run two calls that both need the database, holding it until both wait for it. The
+/// first is then first in line, with the other already as far as it gets without it.
+async fn contending<A, B>(
+    db: &Db,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> (A, B) {
+    let (locked, is_locked) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = db.call(move |_| {
+        locked.send(()).unwrap();
+        released.recv().unwrap();
+        Ok(())
+    });
+    let calls = async {
+        is_locked.await.unwrap();
+        tokio::join!(first, second, async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            release.send(()).unwrap();
+        })
+    };
+    let (held, (a, b, ())) = tokio::join!(holder, calls);
+    held.unwrap();
+    (a, b)
+}
+
+/// The same while the registration and the login run at once: whichever comes first, a
+/// login that got its code completes.
+#[tokio::test]
+async fn a_registration_never_slips_between_the_steps_of_a_login() {
+    let store = store();
+    fill_clients(&store.db).await;
+    let junk = ["https://a/cb".to_string()];
+    let mut completed = 0;
+    for round in 0..40 {
+        let next_in_line: String = store
+            .db
+            .call(|c| {
+                c.query_row(
+                    "SELECT client_id FROM clients \
+                     WHERE client_id NOT IN (SELECT client_id FROM access_tokens) \
+                     ORDER BY created_unix, rowid LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let approve = store.new_code(request(&next_in_line));
+        let register = store.register_client(&junk, None);
+        let code = if round % 2 == 0 {
+            contending(&store.db, approve, register).await.0
+        } else {
+            contending(&store.db, register, approve).await.1
+        };
+        let Ok(code) = code else {
+            continue; // displaced first: the operator is told, and no code exists
+        };
+        let redeem = store.redeem(&code, VERIFIER, CB, None);
+        let register = store.register_client(&junk, None);
+        let redeemed = if round % 4 < 2 {
+            contending(&store.db, redeem, register).await.0
+        } else {
+            contending(&store.db, register, redeem).await.1
+        };
+        assert!(redeemed.is_ok(), "{next_in_line} lost its approved login");
+        completed += 1;
+    }
+    assert!(completed > 0, "no login ever got a code");
+}
+
+/// Nor does the stale-client sweep, which would find the client old and without a token.
+#[tokio::test]
+async fn the_sweep_keeps_a_client_whose_login_was_just_approved() {
+    let store = store();
+    let now = now_unix();
+    let due = now - secs(CLIENT_GRACE);
+    fill_clients(&store.db).await;
+    store
+        .db
+        .call(move |c| c.execute("UPDATE clients SET created_unix = ?1", [due]))
+        .await
+        .unwrap();
+    let first = store.new_code(request("c0")).await.unwrap();
+    let second = store.new_code(request("c0")).await.unwrap();
+
+    let swept = sweep_stale_clients(&store.db, now + secs(CODE_TTL)).await;
+    assert_eq!(swept as i64, MAX_CLIENTS - 1, "all but c0");
+    for code in [first, second] {
+        assert!(store.redeem(&code, VERIFIER, CB, None).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn registration_is_refused_once_every_client_is_logged_in_or_about_to_be() {
     let store = store();
     fill_clients(&store.db).await;
     store
@@ -243,12 +361,14 @@ async fn registration_is_refused_once_every_client_is_logged_in() {
         .call(|c| {
             c.execute(
                 "INSERT INTO refresh_tokens \
-                 SELECT client_id, client_id, client_id, ?1, ?1 FROM clients",
+                 SELECT client_id, client_id, client_id, ?1, ?1 FROM clients \
+                 WHERE client_id <> 'c7'",
                 [i64::MAX],
             )
         })
         .await
         .unwrap();
+    store.new_code(request("c7")).await.unwrap();
     assert_eq!(
         store.register_client(&["https://b/cb".into()], None).await,
         Err(RegisterError::Full)
@@ -454,21 +574,30 @@ async fn revoke_all_ends_every_login() {
     }
 }
 
-/// A login held by a client that registered as `name`.
+/// A login held by the client `client`.
 struct Login {
-    client: String,
+    client: &'static str,
     label: String,
     tokens: Tokens,
 }
 
-async fn log_in(store: &Store, name: &str) -> Login {
-    let client = store
-        .register_client(&[CB.into()], ClientName::parse(name))
+/// Log in as the client `client`, registered as `name`. The id is the test's: a label's
+/// tag is 16 bits of its hash, so ids drawn at random now and then share one.
+async fn log_in(store: &Store, client: &'static str, name: &'static str) -> Login {
+    store
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO clients (client_id, redirect_uri, created_unix, client_name) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                (client, CB, now_unix(), name),
+            )
+        })
         .await
         .unwrap();
-    let code = store.new_code(request(&client)).await.unwrap();
+    let code = store.new_code(request(client)).await.unwrap();
     let tokens = store.redeem(&code, VERIFIER, CB, None).await.unwrap();
-    let label = Agent::new(client.clone(), Some(name)).label();
+    let label = Agent::new(client.into(), Some(name)).label();
     Login {
         client,
         label,
@@ -480,11 +609,12 @@ async fn log_in(store: &Store, name: &str) -> Login {
 async fn revoke_agent_ends_every_login_of_that_agent_and_no_other() {
     let store = store();
     let (gone, kept) = (
-        log_in(&store, "cursor").await,
-        log_in(&store, "cursor").await,
+        log_in(&store, "id-1", "cursor").await,
+        log_in(&store, "id-2", "cursor").await,
     );
+    assert_ne!(gone.label, kept.label, "one name, two tags");
     // A second login of the same client, and a rotation of the first.
-    let code = store.new_code(request(&gone.client)).await.unwrap();
+    let code = store.new_code(request(gone.client)).await.unwrap();
     let second = store.redeem(&code, VERIFIER, CB, None).await.unwrap();
     let rotated = store.refresh(&gone.tokens.refresh, None).await.unwrap();
     let kept_rotated = store.refresh(&kept.tokens.refresh, None).await.unwrap();
@@ -519,7 +649,7 @@ async fn revoke_agent_ends_every_login_of_that_agent_and_no_other() {
 #[tokio::test]
 async fn revoke_agent_ignores_a_label_that_is_not_exactly_one() {
     let store = store();
-    let login = log_in(&store, "cursor").await;
+    let login = log_in(&store, "id-1", "cursor").await;
     let tag = login.label.strip_prefix("cursor#").unwrap();
     for label in [
         "",
@@ -530,7 +660,7 @@ async fn revoke_agent_ignores_a_label_that_is_not_exactly_one() {
         &format!("Cursor#{tag}"),
         &format!("client#{tag}"),
         &format!("{} ", login.label),
-        &login.client,
+        login.client,
     ] {
         assert_eq!(
             revoke_agent(&store.db, label).await.unwrap(),
@@ -572,10 +702,10 @@ async fn revoke_agent_revokes_every_client_that_shares_the_label() {
 async fn a_code_approved_before_a_revocation_is_worthless_after_it() {
     for revoke_everyone in [true, false] {
         let store = store();
-        let login = log_in(&store, "cursor").await;
-        let other = log_in(&store, "other").await;
-        let code = store.new_code(request(&login.client)).await.unwrap();
-        let others_code = store.new_code(request(&other.client)).await.unwrap();
+        let login = log_in(&store, "id-1", "cursor").await;
+        let other = log_in(&store, "id-2", "other").await;
+        let code = store.new_code(request(login.client)).await.unwrap();
+        let others_code = store.new_code(request(other.client)).await.unwrap();
 
         if revoke_everyone {
             revoke_all(&store.db).await.unwrap();
@@ -595,11 +725,11 @@ async fn a_code_approved_before_a_revocation_is_worthless_after_it() {
         // The client is still registered, and a new approval logs it in again.
         assert!(
             store
-                .client_allows_redirect(&login.client, CB)
+                .client_allows_redirect(login.client, CB)
                 .await
                 .unwrap()
         );
-        let code = store.new_code(request(&login.client)).await.unwrap();
+        let code = store.new_code(request(login.client)).await.unwrap();
         assert!(store.redeem(&code, VERIFIER, CB, None).await.is_ok());
     }
 }

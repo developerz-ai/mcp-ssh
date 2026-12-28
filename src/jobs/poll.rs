@@ -1,7 +1,7 @@
 //! Polling a job: status + one newest-first page of its output, from the live
 //! log while it exists, else from the tail saved in its row. And waiting for one
 //! to finish, so a caller need not poll in a loop.
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use super::log::{DEFAULT_PAGE, TailBudget, read_tail};
 use super::{JobError, JobId, JobState, JobStore, TailPage, store};
@@ -34,48 +34,81 @@ impl JobStore {
         let budget = TailBudget::page(limit.unwrap_or(DEFAULT_PAGE));
         // Bind the lookup to a local so the `jobs` guard is released at this `;`.
         let tracked = self.jobs.lock().await.get(id).cloned();
-        if let Some(job) = tracked {
-            let state = job.state.lock().await.clone();
-            let page = match read_tail(&job.log_path, cursor, budget).await {
+        let Some(job) = tracked else {
+            // Not live here — the durable row keeps finished jobs (and jobs from a
+            // previous process) pollable.
+            let Some(row) = self.repo.find(id).await? else {
+                return Ok(None);
+            };
+            let log_path = self.dir.join(format!("{id}.log"));
+            let page = match read_tail(&log_path, cursor, budget).await {
                 Ok(page) => page,
-                // A reaper pass can evict this id and delete its log between the
-                // lookup and this read: once the id is gone that's "unknown job",
-                // not a read fault.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) => saved_page(&row, error, cursor, budget)?,
+            };
+            return Ok(Some((row.state, page)));
+        };
+        let state = job.state.lock().await.clone();
+        match read_tail(&job.log_path, cursor, budget).await {
+            Ok(page) => {
+                let state = match state {
+                    JobState::Running => state,
+                    finished => match self.repo.find(id).await {
+                        Ok(Some(row)) => settled(row.state, finished),
+                        _ => finished,
+                    },
+                };
+                Ok(Some((state, page)))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(row) = self.repo.find(id).await? else {
+                    // A reaper pass can evict this id between the lookup and the
+                    // read. It drops the row, the entry, then the log: once the id is
+                    // gone that's "unknown job", not a read fault.
                     if self.jobs.lock().await.contains_key(id) {
                         return Err(JobError::Log(error));
                     }
                     return Ok(None);
-                }
-                Err(error) => return Err(JobError::Log(error)),
-            };
-            // Once finished, the row is the record: another writer (`mcp-ssh job
-            // kill`) may have decided the final state. Memory answers while the row
-            // can't be read or still says `running`: the supervisor wakes waiters
-            // before it writes the row.
-            let state = match state {
-                JobState::Running => state,
-                finished => match self.repo.find(id).await {
-                    Ok(Some(row)) if !matches!(row.state, JobState::Running) => row.state,
-                    _ => finished,
-                },
-            };
-            return Ok(Some((state, page)));
-        }
-        // Not live here — fall back to the durable row so finished jobs (and jobs
-        // from a previous process) stay pollable.
-        let Some(row) = self.repo.find(id).await? else {
-            return Ok(None);
-        };
-        let log_path = self.dir.join(format!("{id}.log"));
-        let page = match read_tail(&log_path, cursor, budget).await {
-            Ok(page) => page,
-            // Trimmed away or reaped: serve the tail saved in the row.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                store::page_from_tail(&row.tail, cursor, budget.lines).map_err(JobError::Log)?
+                };
+                let page = saved_page(&row, error, cursor, budget)?;
+                Ok(Some((settled(row.state, state), page)))
             }
-            Err(error) => return Err(JobError::Log(error)),
-        };
-        Ok(Some((row.state, page)))
+            Err(error) => Err(JobError::Log(error)),
+        }
+    }
+}
+
+/// The page for a log that couldn't be read. One that is gone is stood in for by the
+/// tail saved in the row when the job finished. `cursor` is taken as an offset in
+/// that tail: one from the longer live log reads as its end.
+///
+/// No tail was saved for a job still running, or one whose finish could not be
+/// written. That is an error: an empty page would say the job printed nothing.
+fn saved_page(
+    row: &store::PersistedJob,
+    error: io::Error,
+    cursor: Option<u64>,
+    budget: TailBudget,
+) -> Result<TailPage, JobError> {
+    if error.kind() != io::ErrorKind::NotFound {
+        return Err(JobError::Log(error));
+    }
+    let page = match &row.tail {
+        Some(tail) => store::page_from_tail(tail, cursor, budget.lines),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the log file is gone, and no output was saved in its place",
+        )),
+    };
+    page.map_err(JobError::Log)
+}
+
+/// The state of a job this process tracks. Once finished, the row is the record:
+/// another writer (`mcp-ssh job kill`) may have decided the final state. Memory
+/// answers while the row still says `running`: the supervisor wakes waiters before
+/// it writes the row, and that write can fail.
+fn settled(row: JobState, memory: JobState) -> JobState {
+    match row {
+        JobState::Running => memory,
+        recorded => recorded,
     }
 }
