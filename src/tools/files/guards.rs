@@ -93,7 +93,8 @@ impl FileGuards {
     /// Hold `paths` as they are named: a final symlink is itself, not its target.
     pub(super) async fn hold<const N: usize>(&self, paths: [&Path; N]) -> Result<Held> {
         let paths = paths.map(Path::to_path_buf);
-        let names = move || paths.iter().map(|p| name(p)).collect::<Result<_>>();
+        let name = |path: &PathBuf| locate(path).map(|(_, name)| name);
+        let names = move || paths.iter().map(name).collect::<Result<_>>();
         let names = blocking(names).await??;
         Ok(self.lock(names).await)
     }
@@ -120,17 +121,15 @@ impl FileGuards {
 impl Resolved {
     fn from(path: PathBuf) -> Result<Self> {
         let end = follow_symlinks(&path)?;
-        let (dir, file) = split(&end);
-        let mut real = dir.canonicalize()?.join(file);
-        if end.as_os_str().as_bytes().ends_with(b"/") {
-            // `file/` names a directory: left in, so that it fails for a file.
-            real.push("");
+        let (dir, name) = locate(&end)?;
+        let mut file = dir.join(&name.2);
+        let spelled = end.as_os_str().as_bytes();
+        if spelled.ends_with(b"/") || spelled.ends_with(b"/.") {
+            // It names a directory, which `Path` forgets: put back, so that it fails
+            // for a file.
+            file.push("");
         }
-        Ok(Self {
-            name: name(&end)?,
-            file: real,
-            path,
-        })
+        Ok(Self { path, file, name })
     }
 
     /// Whether the path still leads to `file`.
@@ -143,32 +142,27 @@ impl Resolved {
     }
 }
 
-/// Whether `path` still names the very file `read` describes. Every write, truncation
-/// or chmod moves the ctime, which (unlike the mtime) nobody can set back; a file
+/// Whether both describe the very same file, unchanged. Every write, truncation or
+/// chmod moves the ctime, which (unlike the mtime) nobody can set back; a file
 /// replaced by a rename has another inode.
-pub(super) fn is_unchanged(path: &Path, read: &Metadata) -> Result<bool> {
+pub(super) fn is_unchanged(read: &Metadata, now: &Metadata) -> bool {
     let version = |m: &Metadata| (m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec());
-    match path.metadata() {
-        Ok(now) => Ok(version(&now) == version(read)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    version(read) == version(now)
 }
 
-fn name(path: &Path) -> Result<Name> {
-    let (dir, file) = split(path);
-    let dir = dir.metadata()?;
-    Ok((dir.dev(), dir.ino(), file.to_os_string()))
-}
-
-/// The directory a path is in, and its name in there.
-fn split(path: &Path) -> (&Path, &OsStr) {
-    match (path.parent(), path.file_name()) {
+/// The directory `path` is in, without a symlink in it, and the name that makes. The
+/// name is that of the directory returned, not of a second look at `path`, which a
+/// link repointed in between would lead elsewhere.
+fn locate(path: &Path) -> Result<(PathBuf, Name)> {
+    let (dir, file) = match (path.parent(), path.file_name()) {
         (Some(dir), Some(file)) if dir.as_os_str().is_empty() => (Path::new("."), file),
         (Some(dir), Some(file)) => (dir, file),
         // `/` or `..`: a directory, which the op goes on to refuse.
         _ => (path, OsStr::new("")),
-    }
+    };
+    let dir = dir.canonicalize()?;
+    let meta = dir.metadata()?;
+    Ok((dir, (meta.dev(), meta.ino(), file.to_os_string())))
 }
 
 /// Resolve a chain of symlinks at `path` to the path they finally name — which

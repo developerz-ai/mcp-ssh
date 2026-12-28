@@ -55,13 +55,13 @@ grep -q '"isError":false' <<<"$out" || fail "job kill: $out"
 
 # A revoked agent that knows the password just logs in again. The replies stay out
 # of the failure message: they hold it.
-no_password() { # where from, words the reply must contain, reply
-  grep -qF "$2" <<<"$3" || fail "$1: the check did not run"
+no_password() { # where from, pattern that shows the check ran, reply
+  grep -qE "$2" <<<"$3" || fail "$1: the check did not run"
   # Not grep: its arguments are in /proc for everyone to read.
   [[ "$3" != *"$MCP_SSH_PASS"* ]] || fail "$1 gives the agent the operator's password"
 }
 no_password "a command's environment" 'PATH=' "$(call 5 bash '{"cmd":"env"}')"
-no_password "the server's own /proc/self/environ" '"id":6' \
+no_password "the server's own /proc/self/environ" '"isError":false|Permission denied' \
   "$(call 6 file '{"action":"read","path":"/proc/self/environ"}')"
 no_password "another process's /proc/<pid>/environ" 'PATH=' \
   "$(call 7 bash '{"cmd":"cat /proc/[0-9]*/environ 2>/dev/null | tr \"\\0\" \"\\n\""}')"

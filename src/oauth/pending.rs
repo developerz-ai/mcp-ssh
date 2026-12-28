@@ -86,6 +86,15 @@ impl<T> Pending<T> {
         live.map(|(value, _)| read(value)).collect()
     }
 
+    /// Apply `change` to every value, from a blocking thread.
+    pub fn blocking_update(&self, change: impl FnMut(&mut T)) {
+        let mut entries = self.entries.blocking_lock();
+        entries
+            .values_mut()
+            .map(|(value, _)| value)
+            .for_each(change);
+    }
+
     #[cfg(test)]
     pub async fn len(&self) -> usize {
         self.entries.lock().await.len()

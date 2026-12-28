@@ -34,10 +34,11 @@ docker run -d --name "$NAME" --cgroupns=private --cap-add SYS_ADMIN --cap-add SY
   --tmpfs /run --tmpfs /run/lock "$NAME" >/dev/null
 
 # Only what the checks run: a mounted checkout would bring a developer's .env.
-docker exec "$NAME" mkdir -p /src/deploy /src/.github/scripts
+docker exec "$NAME" mkdir -p /src/deploy /src/docs /src/.github/scripts
 docker cp -q "$DEB" "$NAME:/src/new.deb"
 docker cp -q "$ROOT/bin" "$NAME:/src/"
 docker cp -q "$ROOT/deploy/install.sh" "$NAME:/src/deploy/"
+docker cp -q "$ROOT/docs/deploy.md" "$NAME:/src/docs/"
 docker cp -q "$ROOT/.github/scripts/smoke.sh" "$NAME:/src/.github/scripts/"
 docker cp -q "$ROOT/.github/scripts/systemd-inside.sh" "$NAME:/src/.github/scripts/"
 

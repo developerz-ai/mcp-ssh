@@ -122,3 +122,37 @@ async fn a_change_outlives_its_request() {
         "temp left"
     );
 }
+
+/// The file to change and the key it is locked and checked by come from one look at
+/// the directory. From two, with `current` repointed in between, a change went to the
+/// old release under the name of the new one, which then passed as current.
+#[test]
+fn the_lock_is_on_the_directory_the_file_is_in() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("r1")).unwrap();
+    std::fs::create_dir(at("r2")).unwrap();
+    std::os::unix::fs::symlink("r1", at("current")).unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                for release in ["r2", "r1"] {
+                    std::os::unix::fs::symlink(release, at("next")).unwrap();
+                    std::fs::rename(at("next"), at("current")).unwrap();
+                }
+            }
+        });
+        let mut apart = 0;
+        for _ in 0..20_000 {
+            let Ok(resolved) = Resolved::from(at("current/conf")) else {
+                continue; // Looked up in the instant of the swap.
+            };
+            let real = resolved.file.parent().unwrap().metadata().unwrap();
+            apart += usize::from((real.dev(), real.ino()) != (resolved.name.0, resolved.name.1));
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(apart, 0, "locked one directory, changed another");
+    });
+}

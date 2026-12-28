@@ -1,3 +1,7 @@
+use std::ffi::{CStr, CString};
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -310,28 +314,61 @@ async fn a_backup_never_overwrites() {
     assert_eq!(names(out.path()), ["dangling", "taken"], "nothing added");
 }
 
-/// Killed at any moment, a backup must not leave something at its name that is not
-/// one: whoever looks sees no file, or all of it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_backup_gets_its_name_only_when_it_is_whole() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Db::open(&dir.path().join("mcp-ssh.db")).unwrap();
-    let out = tempfile::tempdir().unwrap();
-    for i in 0..100 {
-        let dest = out.path().join(format!("{i}.db"));
-        let first_seen = std::thread::spawn({
-            let dest = dest.clone();
-            move || loop {
-                if let Ok(meta) = std::fs::metadata(&dest) {
-                    return meta.len();
-                }
-            }
-        });
-        db.backup(dest.clone()).await.unwrap();
-        let whole = std::fs::metadata(&dest).unwrap().len();
-        assert_eq!(first_seen.join().unwrap(), whole, "round {i}");
+/// The names in `dir` that were given or written to while `run` ran, in order, one per
+/// event. The kernel queues each event before the call causing it returns, so nothing
+/// here depends on which thread runs when.
+fn recorded(dir: &Path, run: impl FnOnce()) -> Vec<String> {
+    let events = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_MODIFY | libc::IN_CLOSE_WRITE;
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).unwrap();
+    // SAFETY: plain inotify calls; the new descriptor is owned by `queue` alone, and
+    // `c_dir` outlives the call that reads it.
+    let mut queue = unsafe {
+        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        assert!(fd >= 0, "{}", Error::last_os_error());
+        let queue = File::from_raw_fd(fd);
+        let watch = libc::inotify_add_watch(fd, c_dir.as_ptr(), events);
+        assert!(watch >= 0, "{}", Error::last_os_error());
+        queue
+    };
+    run();
+    let mut names = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let read = match queue.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return names,
+            Err(e) => panic!("{e}"),
+        };
+        let mut rest = &buf[..read];
+        while !rest.is_empty() {
+            // `struct inotify_event`: 16 bytes, the last 4 the length of the padded name.
+            let len = u32::from_ne_bytes(rest[12..16].try_into().unwrap()) as usize;
+            let name = CStr::from_bytes_until_nul(&rest[16..16 + len]).unwrap();
+            names.push(name.to_str().unwrap().to_string());
+            rest = &rest[16 + len..];
+        }
     }
-    assert_eq!(names(out.path()).len(), 100, "no partial file left");
+}
+
+/// Killed at any moment, a backup must not leave something at its name that is not
+/// one. So the name is given once, and that is the last thing to happen to any file:
+/// an empty one claiming it first, or a write after it, shows up as another event.
+#[test]
+fn a_backup_gets_its_name_only_when_it_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp-ssh.db");
+    Db::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("b.db");
+
+    let seen = recorded(out.path(), || backup(&conn, &dest).unwrap());
+
+    let (last, before) = seen.split_last().unwrap();
+    assert_eq!(last, "b.db", "{seen:?}");
+    assert!(!before.is_empty(), "the copy was made under another name");
+    assert!(!before.contains(last), "{seen:?}");
+    assert_eq!(names(out.path()), ["b.db"], "no partial file left");
 }
 
 /// An upgrade deletes old snapshots by their name, so a backup may not carry one.

@@ -111,7 +111,8 @@ pub(super) async fn refuse_live(
         .map_err(io_err(op, path))?
 }
 
-fn keep_off(
+/// [`refuse_live`] from within a blocking step.
+pub(super) fn keep_off(
     live: &LiveFiles,
     op: &'static str,
     path: &str,

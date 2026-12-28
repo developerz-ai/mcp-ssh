@@ -15,6 +15,7 @@ STATE=/var/lib/mcp-ssh
 # the snapshot the upgrade took.
 OLDEST=2.0.0
 export MCP_SSH_USER=smoke MCP_SSH_PASS=smoke-pass
+cd /root # not /, where a relative path in the service's settings starts
 
 step() { echo "systemd: $*"; }
 fail() {
@@ -63,6 +64,12 @@ expect_refusal() { # words the installer must say, installer arguments...
   if out="$(installer "$@" 2>&1)"; then fail "installer $* succeeded: $out"; fi
   grep -qF "$words" <<<"$out" || fail "installer $* said: $out"
   [ "$(version 2>/dev/null) $(prop MainPID)" = "$before" ] || fail "installer $* changed something"
+}
+
+# The restore steps exactly as docs/deploy.md has them, for this test's database.
+restore_steps() {
+  sed -n "/^sudo bash .*'EOF'\$/,/^EOF\$/p" /src/docs/deploy.md \
+    | sed "s|^export MCP_SSH_DB=.*|export MCP_SSH_DB=$STATE/moved.db|"
 }
 
 installer() { curl -fsSL "$INSTALL_URL" | bash -s -- "$@"; }
@@ -244,25 +251,31 @@ dropin=/run/systemd/system/mcp-ssh.service.d/db.conf
 mkdir -p "${dropin%/*}"
 printf "db_path = '%s'\n" "$STATE/moved.db" >/tmp/moved.toml
 printf '# MCP_SSH_DB=/nowhere\nMCP_SSH_DB="%s"\n' "$STATE/moved.db" >/tmp/moved.env
-for setting in "Environment=MCP_SSH_DB=$STATE/moved.db" "Environment=MCP_SSH_CONFIG=/tmp/moved.toml" \
-  "Environment=MCP_SSH_DB=/nowhere\nEnvironmentFile=/tmp/moved.env"; do
+for setting in "Environment=MCP_SSH_CONFIG=/tmp/moved.toml" \
+  "Environment=MCP_SSH_DB=/nowhere\nEnvironmentFile=/tmp/moved.env" \
+  "Environment=MCP_SSH_DB=${STATE#/}/moved.db" \
+  "WorkingDirectory=$STATE\nEnvironment=MCP_SSH_DB=moved.db" \
+  "Environment=MCP_SSH_DB=$STATE/moved.db"; do
   printf '[Service]\n%b\n' "$setting" >"$dropin"
   systemctl daemon-reload
   expect_refusal "can't open the database" --upgrade --version "$OLDEST"
 done
-rm "$dropin"
-systemctl daemon-reload
 
-step "rolling back to $OLDEST as in docs/deploy.md: no login from the snapshot survives"
-systemctl disable -q --now mcp-ssh
-rm -f "$STATE"/mcp-ssh.db-wal "$STATE"/mcp-ssh.db-shm
-install -m 600 "$STATE/mcp-ssh.db.v5.bak" "$STATE/mcp-ssh.db"
-chown --reference="$STATE" "$STATE/mcp-ssh.db"
-installer --upgrade --version "$OLDEST" | grep -q 'stopped and disabled' || fail "rollback"
-[ "$(prop ActiveState)" = inactive ] || fail "the rollback started the server before the logins were ended"
-mcp-ssh sessions --revoke | grep -qE 'revoked [1-9]' || fail "no login to end in the snapshot"
+step "the restore steps of docs/deploy.md stop at a copy that is not there"
+systemctl start mcp-ssh # still with its database elsewhere
+pid="$(prop MainPID)"
+if out="$(bash <<<"$(restore_steps)" 2>&1)"; then fail "went on: $out"; fi
+grep -q 'No such file' <<<"$out" || fail "restore said: $out"
+[ "$(prop MainPID) $(prop UnitFileState)" = "$pid enabled" ] || fail "stopped the server without a copy"
+[ -f "$STATE/moved.db-wal" ] || fail "removed the live WAL"
+
+step "rolling back to $OLDEST with those steps: no login from the snapshot survives"
+steps="$(restore_steps | sed "s|^copy=.*|copy=$STATE/mcp-ssh.db.v5.bak|; s|^# curl |curl |; s|X\.Y\.Z|$OLDEST|")"
+out="$(bash <<<"$steps" 2>&1)" || fail "restore: $out"
+[[ "$out" == *"stopped and disabled"*"revoked "[1-9]* ]] \
+  || fail "the logins were not ended between the install and the start: $out"
+[ ! -e "$STATE/mcp-ssh.db" ] || fail "touched the default path"
 [ -z "$(find "$STATE" ! -user mcp-ssh)" ] || fail "left files the server can't write: $(ls -la "$STATE")"
-systemctl enable -q --now mcp-ssh
 expect_running "$OLDEST-1" "/tmp/$OLDEST/usr/bin/mcp-ssh"
 [ "$(prop Type) $(prop WatchdogUSec)" = "simple 0" ] || fail "the rollback kept the new unit"
 expect_settings_kept
@@ -284,8 +297,9 @@ reported || fail "mcp-ssh-upgrade.service never reported the new version up"
 expect_running 9.0.0-1 /tmp/new-binary
 expect_settings_kept
 expect_login_kept
-mcp-ssh jobs --all | grep -qE '^upgrade-[0-9-]+ +exited +0 ' \
-  || fail "the job that ran the upgrade is not on record as done: $(mcp-ssh jobs --all)"
+jobs="$(MCP_SSH_DB="$STATE/moved.db" mcp-ssh jobs --all)"
+grep -qE '^upgrade-[0-9-]+ +exited +0 ' <<<"$jobs" \
+  || fail "the job that ran the upgrade is not on record as done: $jobs"
 
 step "a stopped and disabled service stays so"
 systemctl disable -q --now mcp-ssh

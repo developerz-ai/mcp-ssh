@@ -126,19 +126,23 @@ fn drop_an_unused_client(
     Ok(false)
 }
 
-/// Renew a registration the stale-client sweep could drop before a code issued now
-/// expires: the sweep looks for live tokens, and a login has none until it is redeemed.
+/// Renew a registration (of time `registered_at`) that the stale-client sweep could drop
+/// before a code issued now expires: the sweep looks for live tokens, and a login has
+/// none until it is redeemed. Returns the registration time now in effect.
 pub(super) fn keep_until_redeemed(
-    conn: &Connection,
+    tx: &Transaction,
     client_id: &str,
+    registered_at: i64,
     now: i64,
-) -> rusqlite::Result<()> {
-    let due = now.saturating_sub(secs(CLIENT_GRACE) - secs(CODE_TTL));
-    conn.execute(
-        "UPDATE clients SET created_unix = ?1 WHERE client_id = ?2 AND created_unix <= ?3",
-        (now, client_id, due),
+) -> rusqlite::Result<i64> {
+    if registered_at > now.saturating_sub(secs(CLIENT_GRACE) - secs(CODE_TTL)) {
+        return Ok(registered_at);
+    }
+    tx.execute(
+        "UPDATE clients SET created_unix = ?1 WHERE client_id = ?2",
+        (now, client_id),
     )?;
-    Ok(())
+    Ok(now)
 }
 
 /// When `client_id`'s registration took effect; `None` if it isn't registered. A

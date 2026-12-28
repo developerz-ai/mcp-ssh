@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 
 use super::FileError;
-use super::sys::{blocking, c_path};
+use super::sys::c_path;
 
 const ACL: &CStr = c"system.posix_acl_access";
 
@@ -15,7 +15,8 @@ const MAX_ACL_BYTES: usize = 64 * 1024;
 
 /// Give `new` the group, ACL and mode of the file at `old`, which `meta` describes, or
 /// fail: a replacement never lets in anyone the old file kept out. The owner becomes
-/// the service user.
+/// the service user. Blocks, so that it can go in one step with the rename: a `chmod`
+/// that comes between would be undone.
 ///
 /// A file can only be given to a group its owner is in. Where that rules out the old
 /// group, the service user's own takes over its permissions. That changes nothing if
@@ -23,17 +24,15 @@ const MAX_ACL_BYTES: usize = 64 * 1024;
 /// would open the file to one group and close it to the other, so it is refused; to
 /// narrow the bits instead would still lock out the readers they were set for, in a
 /// change that reports success.
-pub(super) async fn keep_access(
+pub(super) fn keep_access(
     op: &'static str,
     path: &str,
     old: &Path,
     meta: &Metadata,
     new: &Path,
 ) -> std::result::Result<(), FileError> {
-    let (old, meta, new) = (old.to_path_buf(), meta.clone(), new.to_path_buf());
-    blocking(move || Access::of(&old, &meta)?.give_to(&new))
-        .await
-        .and_then(|given| given)
+    Access::of(old, meta)
+        .and_then(|access| access.give_to(new))
         .map_err(|source| FileError::AccessNotKept {
             op,
             path: path.to_string(),

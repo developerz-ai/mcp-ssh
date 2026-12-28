@@ -999,7 +999,11 @@ async fn a_path_swapped_for_the_live_database_costs_no_lock() {
     });
     let (path, guards) = (at("path"), FileGuards::new(db.live_files()));
     let mut outcomes = [0, 0];
-    for _ in 0..500 {
+    let start = std::time::Instant::now();
+    // 500 reads, and on a busy machine until it has been seen both ways.
+    while outcomes.iter().sum::<i32>() < 500
+        || (outcomes.contains(&0) && start.elapsed().as_secs() < 20)
+    {
         match super::read(&guards, path.to_str().unwrap(), 0, 1).await {
             Ok(outcome) => {
                 assert_eq!(text(outcome), "x", "read the database");
@@ -1117,24 +1121,100 @@ async fn a_change_never_lands_where_the_path_no_longer_leads() {
     assert!(refused > 0 && done > 0, "{refused} refused, {done} done");
 }
 
-/// `dir/` asks for a directory: no file is created or replaced by that name.
+/// `file/` and `file/.` ask for a directory: no file is created or replaced by such a
+/// name, nor by a symlink that spells its target so.
 #[tokio::test]
-async fn a_path_that_ends_in_a_slash_is_never_a_file() {
+async fn a_path_that_names_a_directory_is_never_a_file() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("file"), "old").unwrap();
-    for name in ["file/", "new/"] {
-        let path = dir.path().join(name);
-        let path = path.to_str().unwrap();
-        assert!(path.ends_with('/'));
-        assert!(write(path, "x").await.is_err(), "write {name}");
-        assert!(append(path, "x").await.is_err(), "append {name}");
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let guards = FileGuards::default();
+    std::fs::write(at("file"), "old").unwrap();
+    std::os::unix::fs::symlink("file/.", at("link")).unwrap();
+    let not_a_directory = |outcome: Result<FileOutcome, FileError>, case: &str| match outcome {
+        Err(FileError::Io { source, .. }) => {
+            assert_eq!(source.raw_os_error(), Some(libc::ENOTDIR), "{case}");
+        }
+        other => panic!("{case}: {other:?}"),
+    };
+    for name in ["file/", "file//", "file/.", "file/./", "file/./.", "link"] {
+        let path = at(name);
+        not_a_directory(write(&path, "new").await, &format!("write {name}"));
+        not_a_directory(append(&path, "new").await, &format!("append {name}"));
+        let edited = super::edit(&guards, &path, "old", "new", false).await;
+        not_a_directory(edited, &format!("edit {name}"));
     }
-    let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("file")).unwrap(),
-        "old"
-    );
+    // Refused as well, with what making their parent directory runs into first.
+    for name in ["file/..", "new/", "new/.", "new/./", "new/.."] {
+        assert!(write(&at(name), "new").await.is_err(), "write {name}");
+        assert!(append(&at(name), "new").await.is_err(), "append {name}");
+    }
+    let _ = std::fs::remove_dir(at("new"));
+    assert_eq!(std::fs::read_to_string(at("file")).unwrap(), "old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+/// What somebody does to the file while a `write` is under way, at every step of it:
+/// the write replaces whatever content is there, but opens the file to nobody.
+#[tokio::test]
+async fn write_never_goes_by_a_mode_that_has_changed() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let chmod = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for event in ["closed", "appears closed", "rewritten", "deleted"] {
+        let mut interfered = 0;
+        for step in 0..60 {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("f");
+            if event != "appears closed" {
+                std::fs::write(&file, "old").unwrap();
+                chmod(&file, 0o644);
+            }
+            let mut change = std::pin::pin!(write(file.to_str().unwrap(), "new"));
+            if steps_tests::advance(change.as_mut(), step).is_some() {
+                break;
+            }
+            if std::fs::read_to_string(&file).is_ok_and(|text| text == "new") {
+                continue; // Already written.
+            }
+            interfered += 1;
+            match event {
+                "closed" => chmod(&file, 0o600),
+                "rewritten" => std::fs::write(&file, "theirs").unwrap(),
+                "deleted" => std::fs::remove_file(&file).unwrap(),
+                _ => drop(
+                    std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&file)
+                        .unwrap(),
+                ),
+            }
+            let outcome = change.await;
+            let case = format!("{event} at step {step}: {outcome:?}");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            if let ("deleted", Err(FileError::ChangedMeanwhile { .. })) = (event, &outcome) {
+                assert_eq!(left, 0, "{case}");
+                continue;
+            }
+            outcome.unwrap();
+            assert_eq!(left, 1, "{case}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "new", "{case}");
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            match event {
+                "rewritten" => assert_eq!(mode, 0o644, "{case}"),
+                // Written anew, as if it had never been there.
+                "deleted" => {
+                    std::fs::write(dir.path().join("any"), "").unwrap();
+                    let any = std::fs::metadata(dir.path().join("any")).unwrap();
+                    assert_eq!(mode, any.permissions().mode() & 0o777, "{case}");
+                }
+                _ => assert_eq!(mode, 0o600, "{case}"),
+            }
+        }
+        assert!(interfered > 2, "{event}: {interfered}");
+    }
 }
 
 /// The guard on the guard: an open anywhere else in the tools would skip the check.

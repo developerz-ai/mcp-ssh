@@ -21,8 +21,8 @@ Nothing real: no release. Say why either way: a release ask opens with your reas
 git fetch --tags --unshallow origin 2>/dev/null || git fetch --tags origin
 last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main)
 git log --format='%h %cI %s' "$last"..origin/main -- src Cargo.toml Cargo.lock Dockerfile deploy/debian deploy/mcp-ssh.service
-grep -m1 '^version' Cargo.toml
-git ls-remote --tags origin "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"   # the stamped version's tag; nothing: never pushed
+stamped=$(git show origin/main:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1); echo "stamped: $stamped"
+git ls-remote --tags origin "v$stamped"   # the stamped version's tag; nothing: never pushed
 ```
 
 The pathspec names what ships in the binary, the image and the `.deb`. `deploy/install.sh` is served from `main` directly and needs no release.

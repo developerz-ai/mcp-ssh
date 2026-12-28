@@ -352,6 +352,74 @@ async fn the_sweep_keeps_a_client_whose_login_was_just_approved() {
     }
 }
 
+/// Clients `a` and `b`, registered so that approving a login of theirs starts to renew
+/// the registration just now. Returns the store and that time.
+async fn clients_about_to_be_renewed() -> (Store, i64) {
+    let store = store();
+    let window = now_unix();
+    let registered = window - secs(CLIENT_GRACE) + secs(CODE_TTL);
+    store
+        .db
+        .call(move |c| {
+            for id in ["a", "b"] {
+                c.execute(
+                    "INSERT INTO clients (client_id, redirect_uri, created_unix) VALUES (?1, ?2, ?3)",
+                    (id, CB, registered),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (store, window)
+}
+
+async fn redeems(store: &Store, code: &str) -> bool {
+    store.redeem(code, VERIFIER, CB, None).await.is_ok()
+}
+
+/// The registration time also tells a revocation, but renewing it is not one: codes
+/// approved before the renewal stay good, that client's and any other's.
+#[tokio::test]
+async fn renewing_a_registration_keeps_the_codes_approved_before_it() {
+    let (store, window) = clients_about_to_be_renewed().await;
+    let before = store.new_code_at(request("a"), window - 1).await.unwrap();
+    let others = store.new_code_at(request("b"), window - 1).await.unwrap();
+    let renewing = store.new_code_at(request("a"), window).await.unwrap();
+
+    assert!(redeems(&store, &others).await);
+    let swept = sweep_stale_clients(&store.db, window + secs(CODE_TTL)).await;
+    assert_eq!(swept, 0, "`a` was renewed, `b` is logged in");
+    assert!(redeems(&store, &before).await);
+    assert!(redeems(&store, &renewing).await);
+}
+
+/// Nor does a renewal bring back a code that a revocation voided, whenever it comes.
+#[tokio::test]
+async fn a_revocation_voids_every_code_approved_before_it_renewal_or_not() {
+    // Between two approvals; the second one renews nothing, or (much later) does.
+    for second_after in [0, secs(CLIENT_GRACE)] {
+        let (store, window) = clients_about_to_be_renewed().await;
+        let first = store.new_code_at(request("a"), window - 1).await.unwrap();
+        revoke_all(&store.db).await.unwrap();
+        let second = store
+            .new_code_at(request("a"), window + second_after)
+            .await
+            .unwrap();
+        assert!(!redeems(&store, &first).await, "{second_after}");
+        assert!(redeems(&store, &second).await, "{second_after}");
+    }
+
+    // After an approval that renewed.
+    let (store, window) = clients_about_to_be_renewed().await;
+    let first = store.new_code_at(request("a"), window - 1).await.unwrap();
+    let second = store.new_code_at(request("a"), window).await.unwrap();
+    let label = Agent::new("a".into(), None).label();
+    revoke_agent(&store.db, &label).await.unwrap();
+    assert!(!redeems(&store, &first).await);
+    assert!(!redeems(&store, &second).await);
+}
+
 #[tokio::test]
 async fn registration_is_refused_once_every_client_is_logged_in_or_about_to_be() {
     let store = store();

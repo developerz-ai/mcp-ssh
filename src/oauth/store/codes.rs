@@ -13,8 +13,9 @@ use crate::oauth::secret::{random_token, verify_pkce};
 #[derive(Debug)]
 pub(super) struct Approval {
     request: ConsentRequest,
-    /// [`registered_at`] when it was approved. Redemption requires the same value: a
-    /// revocation renews it, and a client dropped since then has none.
+    /// [`registered_at`] when it was approved, kept in step when a later approval renews
+    /// it. Redemption requires the same value: a revocation changes only the client's,
+    /// and a client dropped since then has none.
     registered_at: i64,
 }
 
@@ -40,18 +41,40 @@ impl Store {
     /// dropped while the login page was open: a revocation reaches a pending code only
     /// through the client's registration, so without one it could not be called back.
     pub async fn new_code(&self, request: ConsentRequest) -> Result<String, CodeError> {
+        self.new_code_at(request, now_unix()).await
+    }
+
+    /// [`Store::new_code`] at a given time.
+    pub(super) async fn new_code_at(
+        &self,
+        request: ConsentRequest,
+        now: i64,
+    ) -> Result<String, CodeError> {
         let codes = self.codes.clone();
-        let now = now_unix();
         self.db
             .call(move |conn| {
-                keep_until_redeemed(conn, &request.client_id, now)?;
-                let registered_at = registered_at(conn, &request.client_id)?;
-                Ok(registered_at.map(|registered_at| {
-                    codes.blocking_insert(Approval {
-                        request,
-                        registered_at,
-                    })
-                }))
+                // Immediate: no revocation lands between reading the time and renewing it.
+                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                let Some(found) = registered_at(&tx, &request.client_id)? else {
+                    return Ok(None);
+                };
+                let registered_at = keep_until_redeemed(&tx, &request.client_id, found, now)?;
+                tx.commit()?;
+                if registered_at != found {
+                    // A renewal is not a revocation: the codes good until now stay good,
+                    // and one that a revocation voided doesn't match `found`.
+                    codes.blocking_update(|earlier| {
+                        if earlier.client_id() == request.client_id
+                            && earlier.registered_at == found
+                        {
+                            earlier.registered_at = registered_at;
+                        }
+                    });
+                }
+                Ok(Some(codes.blocking_insert(Approval {
+                    request,
+                    registered_at,
+                })))
             })
             .await
             .map_err(|e| {

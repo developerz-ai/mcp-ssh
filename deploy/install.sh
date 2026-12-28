@@ -89,6 +89,18 @@ service_env() { # name
   } | sed -nE "s/^[[:space:]\"']*$1=[\"']?([^\"']*[^\"'[:space:]])[\"']?[[:space:]]*\$/\\1/p" | tail -n1
 }
 
+# The real path of a file named in the service's settings, where a relative one
+# starts from its working directory.
+service_path() { # path
+  local dir
+  dir="$(systemctl show -p WorkingDirectory --value mcp-ssh)"
+  dir="${dir#!}" # "!": the directory may be missing, and then it is /
+  if [ "$dir" = '~' ]; then
+    dir="$(getent passwd "$(systemctl show -p User --value mcp-ssh)" | cut -d: -f6)"
+  fi
+  (cd "${dir:-/}" 2>/dev/null || cd /; realpath -m "$1")
+}
+
 # Where the server keeps its database, resolved as the server does. The real path:
 # SQLite keeps the write-ahead log beside that, not beside a symlink.
 database() {
@@ -97,9 +109,9 @@ database() {
   if [ -z "$db" ]; then
     conf="$(service_env MCP_SSH_CONFIG)"
     db="$(sed -nE "s/^[[:space:]]*db_path[[:space:]]*=[[:space:]]*[\"']([^\"']+).*/\\1/p" \
-      "${conf:-$CONF}" 2>/dev/null)" || true
+      "$(service_path "${conf:-$CONF}")" 2>/dev/null)" || true
   fi
-  realpath -m "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"
+  service_path "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"
 }
 
 # The part of --upgrade that restarts the service. It runs as

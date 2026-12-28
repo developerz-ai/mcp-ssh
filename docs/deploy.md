@@ -68,7 +68,7 @@ The same command with the release to go back to:
 curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash -s -- --upgrade --version X.Y.Z
 ```
 
-If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (beside the real file if the path is a symlink; the newest two are kept). [Restore](#backup-and-restore) that file, with the command above where the steps say so. What was written since the upgrade is lost.
+If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (beside the real file if the path is a symlink; the newest two are kept). [Restore](#backup-and-restore) that file, with the installer line in those steps uncommented. What was written since the upgrade is lost.
 
 ## 🩺 Verify / debug with curl
 
@@ -307,19 +307,26 @@ sudo mcp-ssh backup /var/backups/mcp-ssh-$(date +%F).db   # while the server run
 Use this, not `sqlite3` or `cp`, on a running server. To restore:
 
 ```bash
-sudo systemctl disable --now mcp-ssh
-# a leftover WAL would be replayed over the restored file
-sudo rm -f /var/lib/mcp-ssh/mcp-ssh.db-wal /var/lib/mcp-ssh/mcp-ssh.db-shm
-sudo install -m 600 /var/backups/mcp-ssh-2026-01-31.db /var/lib/mcp-ssh/mcp-ssh.db
-sudo chown --reference=/var/lib/mcp-ssh /var/lib/mcp-ssh/mcp-ssh.db
-# to roll back across a schema change, install the older release here (a disabled service stays stopped)
-# the copy brings back logins revoked since it was made: end every login before the start
-sudo mcp-ssh sessions --revoke && sudo systemctl enable --now mcp-ssh
+sudo bash -euo pipefail <<'EOF'
+copy=/var/backups/mcp-ssh-2026-01-31.db
+export MCP_SSH_DB=/var/lib/mcp-ssh/mcp-ssh.db
+cat "$copy" >/dev/null                      # stops here if there is no such file
+systemctl disable --now mcp-ssh
+rm -f "$MCP_SSH_DB-wal" "$MCP_SSH_DB-shm"   # or SQLite replays them over the copy
+install -m 600 "$copy" "$MCP_SSH_DB"
+chown --reference="$(dirname "$MCP_SSH_DB")" "$MCP_SSH_DB"
+# to roll back across a schema change, uncomment the next line
+# curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | bash -s -- --upgrade --version X.Y.Z
+mcp-ssh sessions --revoke                   # the copy brings back logins revoked since it was made
+systemctl enable --now mcp-ssh
+EOF
 ```
 
-If `MCP_SSH_DB` is set only for the service (its env file, a drop-in), pass it to both commands, or they act on the default path: `sudo MCP_SSH_DB=… mcp-ssh sessions --revoke`.
+It stops at the first step that fails. After `disable` that leaves the server down, so have another way in.
 
-From the agent's own shell, the first command would end the rest: put the commands in a script outside `/tmp` and start it with `sudo systemd-run --collect bash /path/to/script`. If a step fails the server stays down, so have another way in.
+If the service's database is elsewhere (`MCP_SSH_DB` in its env file or a drop-in, or `db_path`), put that path in the second line; for a symlink, the file it points to. `backup` needs an `MCP_SSH_DB` that only the service has as well: `sudo MCP_SSH_DB=… mcp-ssh backup …`.
+
+From the agent's own shell, `disable --now` would end the rest: put the lines between the two `EOF`s in a script outside `/tmp` and start it with `sudo systemd-run --collect bash -euo pipefail /path/to/script`.
 
 ## ⚠️ Hardening checklist
 

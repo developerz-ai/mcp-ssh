@@ -15,8 +15,8 @@ fn a_filesystem_without_acls_has_none_to_read_or_remove() {
 
 /// The replacement is given up rather than let in whom the ACL kept out: an error
 /// here is an error of the whole write or move, before anything is renamed.
-#[tokio::test]
-async fn an_acl_that_cannot_be_kept_is_an_error() {
+#[test]
+fn an_acl_that_cannot_be_kept_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old");
     std::fs::write(&old, "s=1").unwrap();
@@ -24,22 +24,20 @@ async fn an_acl_that_cannot_be_kept_is_an_error() {
         return; // No ACLs here.
     }
     let meta = std::fs::metadata(&old).unwrap();
-    let err = keep_access("write", "x", &old, &meta, Path::new(NO_ACLS))
-        .await
-        .unwrap_err();
+    let err = keep_access("write", "x", &old, &meta, Path::new(NO_ACLS)).unwrap_err();
     assert!(err.to_string().contains("could not keep its ACL"), "{err}");
 }
 
 /// Another group's `0640` file, as this user finds one: with the group's bits copied
 /// but not the group, this user's own group could read it.
-#[tokio::test]
-async fn a_group_that_cannot_be_kept_opens_the_file_to_no_other() {
+#[test]
+fn a_group_that_cannot_be_kept_opens_the_file_to_no_other() {
     let (shadow, dir) = (Path::new("/etc/shadow"), tempfile::tempdir().unwrap());
     let meta = std::fs::metadata(shadow).unwrap();
     let new = dir.path().join("new");
     std::fs::write(&new, "").unwrap();
     std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let kept = keep_access("write", "x", shadow, &meta, &new).await;
+    let kept = keep_access("write", "x", shadow, &meta, &new);
     let now = std::fs::metadata(&new).unwrap();
     if meta.mode() & 0o077 != 0o040 || now.gid() == meta.gid() {
         return; // Not Debian's shadow file, or a user who can keep its group.

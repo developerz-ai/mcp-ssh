@@ -98,7 +98,6 @@ async fn copy_across(live: &LiveFiles, src: &str, dest: &str) -> Result<(), File
             .await
             .map_err(io_err("move", src))?;
         out.sync_all().await.map_err(io_err("move to", dest))?;
-        keep_access("move", src, Path::new(src), &read, &tmp).await?;
         let (tmp, from, to) = (tmp.clone(), src.to_string(), dest.to_string());
         blocking(move || settle(&tmp, &from, &to, &read))
             .await
@@ -112,15 +111,21 @@ async fn copy_across(live: &LiveFiles, src: &str, dest: &str) -> Result<(), File
     moved
 }
 
-/// Put the copy `tmp` in place and remove `src`, if `src` is still what was `copied`:
-/// whatever was written to it since would be removed with it. Blocks, so that little
-/// can be written between that look and the removal.
+/// Put the copy `tmp` in place, open to whom `src` is, and remove `src`, if that is
+/// still what was `copied`: whatever was written to it since would be removed with it.
+/// Blocks, so that little can be written between that look and the removal.
 fn settle(tmp: &Path, src: &str, dest: &str, copied: &Metadata) -> Result<(), FileError> {
-    if !is_unchanged(Path::new(src), copied).map_err(io_err("move", src))? {
-        return Err(FileError::ChangedMeanwhile {
-            path: src.to_string(),
-        });
+    let changed = || FileError::ChangedMeanwhile {
+        path: src.to_string(),
+    };
+    let now = std::fs::metadata(src).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => changed(),
+        _ => io_err("move", src)(e),
+    })?;
+    if !is_unchanged(copied, &now) {
+        return Err(changed());
     }
+    keep_access("move", src, Path::new(src), &now, tmp)?;
     noreplace(tmp, Path::new(dest)).map_err(|e| match e.raw_os_error() {
         Some(libc::EEXIST) => destination_exists(dest),
         _ => io_err("move to", dest)(e),
