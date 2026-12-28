@@ -21,12 +21,12 @@ Rust 2024 + Cargo, toolchain pinned in `rust-toolchain.toml`. The gate is `bin/c
 - Files ≤300 non-test LOC; a new or removed `src` file updates docs/module-map.md (`tests/module_map.rs` fails otherwise).
 - A user-visible change adds its line to `docs/changelog/unreleased.md` in the same PR.
 - `rust-toolchain.toml`, `Cargo.toml` `rust-version` and the Dockerfile base move together, in one PR.
-- A security-path finding (auth, OAuth, config/credentials, command execution, signalling) is must-fix: there is no human merge behind the bot, so the review is the gate.
+- A security-path finding (auth, OAuth, config/credentials, command execution, signalling) is must-fix: nobody reviews the bot's own and the dependency bots' PRs after it, so the review is the gate.
 
 ## Gates that matter
 
 - Required by the `main-protection` ruleset: `fmt`, `check`, `audit` (cargo audit) and `builds` (`image` and `deb` in one). `shellcheck` also runs in `ci.yml`; red, it is a finding even though it does not block.
-- The image job builds and smokes the container on every PR (`.github/scripts/smoke.sh`: healthz, OAuth, bash, job kill); the `deb` job installs the package in a clean Debian. Both prove the shipping artefacts, not just the code.
+- On every PR that is not docs-only, the image job builds and smokes the container (`.github/scripts/image.sh`, `smoke.sh`: healthz, OAuth, bash, job kill, no password in reach); the `deb` job installs, upgrades and rolls back the package on a real systemd (`systemd.sh`). Both prove the shipping artefacts, not just the code.
 - `tests/public_tree.rs` scans every tracked file (minus `.dz/`) for facts about our own infrastructure.
 
 ## Never flag

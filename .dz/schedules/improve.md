@@ -1,4 +1,4 @@
-# Brief: monthly improvement
+# Brief: twice-monthly improvement
 
 Fired on the first and third Monday of the month by `schedules: improve` (`weeks_of_month: [1, 3]`).
 
@@ -29,7 +29,7 @@ Read a failing job's log before deciding anything. A red run whose log names a m
 
 ## Ship
 
-One small PR per improvement, its evidence in the body, `bin/check` green first, a line in `docs/changelog/unreleased.md` when users see it. Never bump the version, and never touch release automation from this checkup: open an issue instead. A breaking change is never merged by this lane (`escalate.ask_before_acting: [breaking_change]`): open the PR or issue and leave it for a maintainer.
+One small PR per improvement, its evidence in the body, `bin/check` green first, a line in `docs/changelog/unreleased.md` when users see it. Never bump the version, and never touch release automation from this checkup: open an issue instead. A breaking change is never merged by this lane: open the PR or issue and leave it for a maintainer.
 Check no open PR or issue already covers it. If nothing is worth changing, do nothing: no empty PRs, no churn.
 
 ## Rows

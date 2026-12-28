@@ -74,6 +74,17 @@ restore_steps() {
 
 installer() { curl -fsSL "$INSTALL_URL" | bash -s -- "$@"; }
 
+# What mcp-ssh-upgrade.service must have logged in the end, for a caller it outlives.
+# Only from journal_mark on: earlier steps made it say much the same.
+journal_mark() { CURSOR="$(journalctl -q -n 0 --show-cursor | sed -n 's/^-- cursor: //p')"; }
+await_report() { # words
+  for _ in $(seq 90); do
+    if journalctl -u mcp-ssh-upgrade -o cat --after-cursor="$CURSOR" | grep -F "$1" >/dev/null; then return; fi
+    sleep 1
+  done
+  fail "mcp-ssh-upgrade.service never reported: $1"
+}
+
 # Types each answer once its prompt shows: apt eats whatever is typed ahead.
 interactive_install() { # installer arguments...
   : >/tmp/install.log
@@ -241,6 +252,20 @@ pid="$(prop MainPID)"
 installer --upgrade | grep -q 'Nothing to do' || fail "re-ran an upgrade to the same version"
 [ "$(prop MainPID)" = "$pid" ] || fail "restarted for nothing"
 
+step "a downgrade whose package fails to install leaves the installed release in place"
+cp /tmp/pkg/DEBIAN/postinst /tmp/postinst
+sed -i 's/^set -e$/exit 1/' /tmp/pkg/DEBIAN/postinst
+add_release v8.0.0 "$(repack 8.0.0)"
+mv /tmp/postinst /tmp/pkg/DEBIAN/postinst
+expect_refusal "could not install mcp-ssh 8.0.0-1" --upgrade --version 8.0.0
+cmp -s /usr/bin/mcp-ssh /tmp/new-binary || fail "the wrong binary would start next"
+
+step "a downgrade is refused when the installed release could not be put back"
+installed="/srv/www/repos/$REPO/releases/tags/v9.0.0"
+mv "$installed" /tmp/v9.0.0
+expect_refusal "no way back" --upgrade --version "$latest"
+mv /tmp/v9.0.0 "$installed"
+
 step "rolling back to $OLDEST: refused until its database is restored"
 expect_refusal "can't open the database" --upgrade --version "$OLDEST"
 systemctl stop mcp-ssh
@@ -271,6 +296,31 @@ grep -q 'No such file' <<<"$out" || fail "restore said: $out"
 [ "$(prop MainPID) $(prop UnitFileState)" = "$pid enabled" ] || fail "stopped the server without a copy"
 [ -f "$STATE/moved.db-wal" ] || fail "removed the live WAL"
 
+step "a rollback from inside that slips past the schema check puts the installed release back"
+systemctl stop mcp-ssh
+mv "$STATE/moved.db" "$STATE/it's.db" # an apostrophe: more than the installer can read
+{ cat /etc/mcp-ssh/config.toml; echo "db_path = \"$STATE/it's.db\""; } >"$STATE/odd.toml"
+chown mcp-ssh "$STATE/odd.toml"
+sed -i "s|^Environment=.*|Environment=MCP_SSH_CONFIG=$STATE/odd.toml|" "$dropin"
+systemctl daemon-reload
+systemctl start mcp-ssh
+journal_mark
+agent_bash rollback "curl -fsSL $INSTALL_URL | sudo bash -s -- --upgrade --version $OLDEST" >/dev/null
+await_report "mcp-ssh $OLDEST-1 did not come up (its log is further up). mcp-ssh 9.0.0-1 is back and up."
+await_report "mcp-ssh-upgrade.service: Failed with result"
+expect_running 9.0.0-1 /tmp/new-binary
+[ "$(prop Type)" = notify ] || fail "the old unit stayed"
+expect_settings_kept
+expect_login_kept
+
+step "a server that is down can be replaced even if its release is gone"
+rm "$installed" # for the rest of the test: a disabled service needs no way back either
+systemctl stop mcp-ssh
+mv "$STATE/it's.db" "$STATE/moved.db"
+sed -i "s|^Environment=.*|Environment=MCP_SSH_DB=$STATE/moved.db|" "$dropin"
+systemctl daemon-reload
+installer --upgrade --version "$latest" | grep -F "mcp-ssh $latest-1 is up (was 9.0.0-1)" >/dev/null || fail "downgrade"
+
 step "rolling back to $OLDEST with those steps: no login from the snapshot survives"
 steps="$(restore_steps | sed "s|^copy=.*|copy=$STATE/mcp-ssh.db.v5.bak|; s|^# curl |curl |; s|X\.Y\.Z|$OLDEST|")"
 out="$(bash <<<"$steps" 2>&1)" || fail "restore: $out"
@@ -288,14 +338,10 @@ step "upgrading to the latest release, $latest"
 installer --upgrade --version "$latest" | grep -qF "mcp-ssh $latest-1 is up" || fail "upgrade"
 
 step "upgrading from inside, through the bash tool"
+journal_mark
 out="$(agent_bash upgrade "curl -fsSL $INSTALL_URL | sudo bash -s -- --upgrade")"
 grep -q 'mcp-ssh-upgrade.service' <<<"$out" || fail "the agent was told: $out"
-reported() { journalctl -u mcp-ssh-upgrade -o cat | grep -qF "mcp-ssh 9.0.0-1 is up (was $latest-1)"; }
-for _ in $(seq 90); do
-  if reported; then break; fi
-  sleep 1
-done
-reported || fail "mcp-ssh-upgrade.service never reported the new version up"
+await_report "mcp-ssh 9.0.0-1 is up (was $latest-1)"
 expect_running 9.0.0-1 /tmp/new-binary
 expect_settings_kept
 expect_login_kept

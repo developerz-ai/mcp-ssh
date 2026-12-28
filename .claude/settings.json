@@ -12,6 +12,11 @@
       "Bash(gh pr *:*)",
       "Bash(docker *:*)",
       "Bash(cargo deb:*)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)"
     ]
   }
 }

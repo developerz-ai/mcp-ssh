@@ -114,35 +114,55 @@ database() {
   service_path "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"
 }
 
+# Whether the operator has stopped and disabled the service: it is left that way.
+parked() {
+  if systemctl is-enabled -q mcp-ssh; then return 1; fi
+  case "$(systemctl show -p ActiveState --value mcp-ssh)" in
+    inactive | failed) ;;
+    *) return 1 ;;
+  esac
+}
+
+install_deb() { # <deb>
+  apt-get install -q -y --allow-downgrades -o DPkg::Lock::Timeout=300 "$1" && systemctl daemon-reload
+}
+
 # The part of --upgrade that restarts the service. It runs as
 # mcp-ssh-upgrade.service: the agent's shell lives in mcp-ssh.service's cgroup,
 # where the restart would kill it before it could check the result.
-apply_upgrade() { # <work dir> <deb> <new version> <previous version>
-  local restart=true
+apply_upgrade() { # <work dir> <deb> <new version> <previous version> <deb of the previous version, or "">
   # shellcheck disable=SC2064 # expand now: $1 is gone when the trap runs
   trap "rm -rf '$1'" EXIT
-  if ! systemctl is-enabled -q mcp-ssh; then
-    case "$(systemctl show -p ActiveState --value mcp-ssh)" in
-      inactive | failed) restart=false ;;
-    esac
-  fi
-  apt-get install -q -y --allow-downgrades -o DPkg::Lock::Timeout=300 "$2" \
-    || die "could not install mcp-ssh $3; the service was not restarted"
-  systemctl daemon-reload
-  if ! "$restart"; then
+  if parked; then
+    install_deb "$2" || die "could not install mcp-ssh $3"
     echo "mcp-ssh $3 is installed (was $4). The service was stopped and disabled, and stays so."
     return
   fi
+  if ! install_deb "$2"; then
+    # Its files may be in place already, and would run from the next restart on.
+    [ -z "$5" ] || install_deb "$5" \
+      || die "could not install mcp-ssh $3, nor put $4 back; the service was not restarted"
+    die "could not install mcp-ssh $3; the service was not restarted"
+  fi
   # A failed start is not the verdict yet: systemd keeps trying.
   systemctl restart mcp-ssh || true
-  came_up || die "mcp-ssh $3 (was $4) is installed but does not answer /healthz; its log is above." \
+  if came_up; then
+    echo "mcp-ssh $3 is up (was $4)."
+    return
+  fi
+  [ -n "$5" ] || die "mcp-ssh $3 (was $4) is installed but does not answer /healthz; its log is above." \
     "Fix that and run --upgrade again, or go back with --upgrade --version <release>"
-  echo "mcp-ssh $3 is up (was $4)."
+
+  echo "mcp-ssh $3 did not come up; its log is above. Putting $4 back."
+  install_deb "$5" || die "could not put mcp-ssh $4 back; $3 is installed and does not answer /healthz"
+  systemctl restart mcp-ssh || true
+  came_up || die "mcp-ssh $4 is installed again but does not answer /healthz either; its log is above"
+  die "mcp-ssh $3 did not come up (its log is further up). mcp-ssh $4 is back and up."
 }
 
 # Replace the installed package ($INSTALLED) with $DEB, in $WORK.
 upgrade() {
-  local new="${DEB_NAME#mcp-ssh_}" wait=(--wait) failed=false pid db since
+  local new="${DEB##*/mcp-ssh_}" wait=(--wait) failed=false pid db back="" since
   new="${new%_*}"
   # A restart ends every job, so not for nothing. A running binary that was
   # replaced on disk no longer reads as /usr/bin/mcp-ssh.
@@ -168,10 +188,23 @@ upgrade() {
     die "mcp-ssh $new can't open the database: a later release changed its schema. Nothing" \
       "was touched. Restore the snapshot from before that change first (docs/deploy.md, Roll back)"
   fi
+  # That check can miss an unusual database path, so a downgrade that does not
+  # come up is undone. (An upgrade can't be: it may have changed the schema.) A
+  # server that is down has nothing to lose, and may need the older release.
+  if dpkg --compare-versions "$new" lt "$INSTALLED" && ! parked; then
+    if ! back="$(fetch "${INSTALLED%-*}")"; then
+      if wait_healthy 3; then
+        die "no way back: if mcp-ssh $new did not come up, $INSTALLED could not be installed again" \
+          "(why: above). Nothing was changed. To go on regardless, stop the service first"
+      fi
+      echo "==> mcp-ssh is down and $INSTALLED can't be fetched: going on without a way back" >&2
+      back=""
+    fi
+  fi
 
   {
     echo 'set -euo pipefail'
-    declare -f die wait_healthy came_up apply_upgrade
+    declare -f die wait_healthy came_up parked install_deb apply_upgrade
     # shellcheck disable=SC2016 # expanded by the unit's shell
     echo 'apply_upgrade "$@"'
   } >"$WORK/apply.sh"
@@ -181,7 +214,7 @@ upgrade() {
   trap - EXIT # from here the unit removes $WORK
   systemd-run --unit=mcp-ssh-upgrade --collect --quiet "${wait[@]}" \
     --setenv=DEBIAN_FRONTEND=noninteractive \
-    /bin/bash "$WORK/apply.sh" "$WORK" "$DEB" "$new" "$INSTALLED" || failed=true
+    /bin/bash "$WORK/apply.sh" "$WORK" "$DEB" "$new" "$INSTALLED" "$back" || failed=true
   if "$failed"; then
     rm -rf "$WORK"
   elif [ "${#wait[@]}" -eq 0 ]; then
@@ -196,6 +229,29 @@ EOF
   journalctl --sync
   journalctl -u mcp-ssh-upgrade -o cat --no-pager --since "$since"
   if "$failed"; then die "the upgrade to $new failed (log above)"; fi
+}
+
+# Download a release's .deb for this architecture into $WORK, verify it, and print
+# its path. Every step has its own `|| die`: a caller's `||` turns `set -e` off.
+fetch() { # <version, or "" for the latest>
+  local json url sums name
+  echo "==> Fetching ${1:-latest} release for $ARCH …" >&2
+  json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/${1:+tags/v}${1:-latest}")" \
+    || die "could not get the ${1:-latest} release from GitHub"
+  url="$(grep -oE "https://[^\"]*_${ARCH}\.deb" <<<"$json" | head -n1 || true)"
+  [ -n "$url" ] || die "no .deb asset for $ARCH in the release"
+  sums="$(grep -oE 'https://[^"]*/SHA256SUMS' <<<"$json" | head -n1 || true)"
+  [ -n "$sums" ] || die "the release has no SHA256SUMS asset; refusing to install unverified"
+
+  name="$(basename "$url")"
+  echo "==> Downloading $name …" >&2
+  curl -fSL --progress-bar "$url" -o "$WORK/$name" || die "could not download $name"
+  curl -fsSL "$sums" -o "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
+  echo "==> Verifying checksum …" >&2
+  grep -E "  ${name//./\\.}\$" "$WORK/SHA256SUMS" >"$WORK/expected" \
+    || die "$name is not listed in SHA256SUMS"
+  (cd "$WORK" && sha256sum --quiet -c expected >&2) || die "checksum mismatch for $name"
+  echo "$WORK/$name"
 }
 
 # What the chosen mode needs from the host, checked before anything changes.
@@ -221,27 +277,12 @@ case "$ARCH" in
   amd64|arm64) ;;
   *) die "unsupported architecture '$ARCH' (releases ship amd64 and arm64 only)" ;;
 esac
-echo "==> Fetching ${VERSION:-latest} release for $ARCH …"
-API="https://api.github.com/repos/$REPO/releases/${VERSION:+tags/v}${VERSION:-latest}"
-RELEASE_JSON="$(curl -fsSL "$API")" || die "could not get the ${VERSION:-latest} release from GitHub"
-URL="$(grep -oE "https://[^\"]*_${ARCH}\.deb" <<<"$RELEASE_JSON" | head -n1 || true)"
-[ -n "$URL" ] || die "no .deb asset for $ARCH in the release"
-SUMS_URL="$(grep -oE 'https://[^"]*/SHA256SUMS' <<<"$RELEASE_JSON" | head -n1 || true)"
-[ -n "$SUMS_URL" ] || die "the release has no SHA256SUMS asset; refusing to install unverified"
 
 # Not /tmp: from inside the service that is its PrivateTmp, which the upgrade
 # unit can't see.
 WORK="$(mktemp -d /var/cache/mcp-ssh-install.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
-DEB_NAME="$(basename "$URL")"
-DEB="$WORK/$DEB_NAME"
-echo "==> Downloading $DEB_NAME …"
-curl -fSL --progress-bar "$URL" -o "$DEB"
-curl -fsSL "$SUMS_URL" -o "$WORK/SHA256SUMS"
-echo "==> Verifying checksum …"
-grep -E "  ${DEB_NAME//./\\.}\$" "$WORK/SHA256SUMS" >"$WORK/expected" \
-  || die "$DEB_NAME is not listed in SHA256SUMS"
-(cd "$WORK" && sha256sum --quiet -c expected) || die "checksum mismatch for $DEB_NAME"
+DEB="$(fetch "$VERSION")" || exit 1
 
 if "$UPGRADE"; then
   upgrade

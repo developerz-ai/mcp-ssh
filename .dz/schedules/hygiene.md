@@ -1,8 +1,8 @@
-<!-- Read by the monthly `improve` checkup (.dz/schedules/improve.md). Edit it to steer that pass. -->
+<!-- Read by the twice-monthly `improve` checkup (.dz/schedules/improve.md). Edit it to steer that pass. -->
 
 # Hygiene checkup
 
-This is the hygiene read the monthly `improve` checkup uses: a deep read for defects tests never show. You read files only: no shell, network or database, so a finding whose harm depends
+This is the hygiene read the twice-monthly `improve` checkup uses: a deep read for defects tests never show. You read files only: no shell, network or database, so a finding whose harm depends
 on a size or a rate you cannot see is marked `measure first: yes`, never guessed.
 
 ## What to look for

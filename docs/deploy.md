@@ -68,6 +68,8 @@ The same command with the release to go back to:
 curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash -s -- --upgrade --version X.Y.Z
 ```
 
+If the older release doesn't come up, the installer puts the current one back and exits non-zero. It downloads that package first, and refuses the rollback if it can't, unless the server is down anyway.
+
 If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (beside the real file if the path is a symlink; the newest two are kept). [Restore](#backup-and-restore) that file, with the installer line in those steps uncommented. What was written since the upgrade is lost.
 
 ## 🩺 Verify / debug with curl
