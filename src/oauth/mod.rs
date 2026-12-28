@@ -17,14 +17,15 @@ mod consent;
 mod flow;
 mod metadata;
 mod pending;
+mod redirect;
 mod secret;
 mod store;
 
 pub use metadata::base_url;
 pub use secret::hash_token;
 pub use store::{
-    AgentActivity, PRESENCE_WINDOW, Store, StoreUnavailable, revoke_all, sweep_expired_access,
-    sweep_expired_refresh, sweep_stale_clients,
+    AgentActivity, PRESENCE_WINDOW, Store, StoreUnavailable, revoke_agent, revoke_all,
+    sweep_expired_access, sweep_expired_refresh, sweep_stale_clients,
 };
 
 /// Largest request body the OAuth routes accept. Every legitimate body (a token

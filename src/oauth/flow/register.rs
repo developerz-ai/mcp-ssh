@@ -7,9 +7,10 @@ use axum::{
 };
 use serde_json::json;
 
-use super::{is_allowed_redirect, json_error};
+use super::json_error;
 use crate::agent::ClientName;
 use crate::oauth::AuthState;
+use crate::oauth::redirect::is_allowed_redirect;
 use crate::oauth::store::RegisterError;
 
 /// Most redirect URIs one client may register.

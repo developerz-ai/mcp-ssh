@@ -4,28 +4,27 @@
 
 // ---- bash ----
 
-/// Longest `timeout` honoured, in seconds: past it a command is backgrounded
-/// anyway, so a request can't sit open for hours.
-pub const MAX_BASH_TIMEOUT_SECS: u64 = 600;
+/// Longest `bash` `timeout` and `poll` `wait` honoured, in seconds: the job runs
+/// on in the background anyway, so a request needn't sit open for hours.
+pub const MAX_WAIT_SECS: u64 = 600;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BashArgs {
-    /// Shell command to run (must not be empty).
+    /// Shell command to run; not empty.
     pub cmd: String,
-    /// Working directory (optional; must be an existing directory).
+    /// Directory to run in; must exist.
     pub cwd: Option<String>,
-    /// Seconds to wait inline before backgrounding (default 2, at most 600).
+    /// Seconds to wait for the output before backgrounding (default 2, at most
+    /// 600). It never kills the command.
     pub timeout: Option<u64>,
-    /// Background immediately and return a job id without waiting.
+    /// Return a job id at once, without waiting.
     pub bg: Option<bool>,
-    /// Run in an interactive bash that sources `~/.bashrc` so aliases and
-    /// version managers (mise/nvm/rbenv) resolve. Default false (faster bare
-    /// `sh -c`); set true when the command needs the user's shell setup.
+    /// Source `~/.bashrc`, for aliases and version managers (mise/nvm/rbenv).
+    /// Default false: a faster, bare `sh -c`.
     pub interactive: Option<bool>,
-    /// Short label for this job, e.g. "build-api" or "deploy check". It becomes
-    /// the job id prefix (`<title>-HH-MM-SS`) so you can tell your own jobs apart
-    /// in `job(action="list")`. Optional; omit and the id is `job-HH-MM-SS`.
+    /// Short label, e.g. "build-api": the job id becomes `<title>-HH-MM-SS`, so
+    /// you can tell your jobs apart.
     pub title: Option<String>,
 }
 
@@ -109,17 +108,18 @@ where
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JobArgs {
-    /// What to do: poll, list, or kill. Defaults to list.
+    /// Default list.
     #[serde(default, deserialize_with = "lenient_action")]
     pub action: JobAction,
     /// [poll, kill] job id.
     pub id: Option<String>,
-    /// [poll, list] where the next page starts: pass the previous response's
-    /// next_cursor. Omit for the first page (poll: the latest output; list: the
-    /// newest jobs).
+    /// [poll, list] the cursor the previous reply named, for older output or
+    /// jobs. Omit for the newest.
     pub cursor: Option<u64>,
-    /// [poll] max lines to return (default 200); [list] max jobs (default and
-    /// most 200).
+    /// [poll] seconds to wait for the job to finish before replying (default 0, at
+    /// most 600).
+    pub wait: Option<u64>,
+    /// [poll] max lines (default 200); [list] max jobs (default and most 200).
     pub limit: Option<usize>,
 }
 
@@ -134,6 +134,7 @@ pub struct JobArgs {
 #[schemars(inline)]
 pub enum FileAction {
     Read,
+    Edit,
     Write,
     Append,
     Delete,
@@ -147,24 +148,29 @@ pub enum FileAction {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileArgs {
-    /// What to do.
     pub action: FileAction,
-    /// [read, write, append, delete, list, grep] target path.
+    /// [every action but move] target path.
     pub path: Option<String>,
-    /// [write, append] file content.
+    /// [edit] exact text to replace, whitespace included. It must occur once,
+    /// unless replace_all=true.
+    pub old: Option<String>,
+    /// [edit] replacement text; "" deletes `old`.
+    pub new: Option<String>,
+    /// [edit] replace every occurrence of `old` (default false).
+    pub replace_all: Option<bool>,
+    /// [write, append] text to write; missing parent directories are created.
     pub content: Option<String>,
-    /// [grep] basic regular expression (grep's default syntax) to search for.
+    /// [grep] basic regular expression, as grep takes by default.
     pub pattern: Option<String>,
-    /// [list, grep, delete] recurse into subdirectories; delete requires it to
-    /// remove a non-empty directory.
+    /// [list, grep, delete] include everything below a directory. grep needs it
+    /// for any directory, delete for a non-empty one.
     pub recursive: Option<bool>,
     /// [move] source path.
     pub src: Option<String>,
-    /// [move] destination path — the full new path, not a directory to move into.
+    /// [move] the full new path, not a directory to move into.
     pub dest: Option<String>,
-    /// [read] line offset to start from (default 0).
+    /// [read] line to start at (default 0): the previous reply's next_cursor.
     pub cursor: Option<usize>,
-    /// [read] max lines to return (default 200, at most 1000; a page is also
-    /// capped at 64 KiB).
+    /// [read] max lines (default 200, at most 1000; a page stops at 64 KiB).
     pub limit: Option<usize>,
 }

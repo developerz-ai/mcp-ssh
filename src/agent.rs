@@ -38,16 +38,27 @@ impl ClientName {
 }
 
 /// Characters that never belong in a displayed name: controls (C0, DEL, C1) and
-/// the zero-width / bidi-override formatting marks that disguise what is shown.
+/// whatever renders as nothing — zero-width and bidi formatting, fillers, variation
+/// selectors, tag characters — which disguise what is shown or hide text only a
+/// machine reads.
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
-            '\u{00AD}'                // soft hyphen
-            | '\u{200B}'..='\u{200F}' // zero-width, LRM/RLM
-            | '\u{202A}'..='\u{202E}' // bidi embeddings/overrides
-            | '\u{2060}'..='\u{2064}' // word joiner, invisible operators
-            | '\u{2066}'..='\u{2069}' // bidi isolates
-            | '\u{FEFF}'              // BOM / zero-width no-break space
+            '\u{00AD}'                  // soft hyphen
+            | '\u{034F}'                // combining grapheme joiner
+            | '\u{061C}'                // Arabic letter mark
+            | '\u{115F}'..='\u{1160}'   // Hangul fillers
+            | '\u{17B4}'..='\u{17B5}'   // Khmer inherent vowels
+            | '\u{180B}'..='\u{180F}'   // Mongolian selectors, vowel separator
+            | '\u{200B}'..='\u{200F}'   // zero-width, LRM/RLM
+            | '\u{202A}'..='\u{202E}'   // bidi embeddings/overrides
+            | '\u{2060}'..='\u{206F}'   // word joiner, invisible operators, bidi isolates
+            | '\u{3164}'                // Hangul filler
+            | '\u{FE00}'..='\u{FE0F}'   // variation selectors
+            | '\u{FEFF}'                // BOM / zero-width no-break space
+            | '\u{FFA0}'                // halfwidth Hangul filler
+            | '\u{FFF0}'..='\u{FFFB}'   // unassigned ignorables, interlinear annotation
+            | '\u{E0000}'..='\u{E0FFF}' // tags, supplementary variation selectors
         )
 }
 

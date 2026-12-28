@@ -21,6 +21,8 @@ env:
 
 # Every action is pinned to a commit SHA (Dependabot's github-actions ecosystem
 # keeps them fresh). The Rust toolchain comes from rust-toolchain.toml.
+# A tag's run uses no build cache: what it publishes is attested as built from the
+# tag's source, so no earlier run may have a hand in it.
 jobs:
   # Docs-only PRs skip the image and .deb builds (nothing they ship changed). `main` pushes and
   # tags always build, and so does a run where this job failed: only an explicit `false` skips.
@@ -34,6 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+          persist-credentials: false
       - id: diff
         run: |
           build=true
@@ -49,6 +52,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --check
 
@@ -57,8 +62,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }} # zizmor: ignore[cache-poisoning] a tag skips it
       - run: cargo clippy --locked --all-targets -- -D warnings
       # Includes tests/e2e/: boots the real binary and drives it over HTTP.
       - run: cargo test --locked
@@ -73,6 +81,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-audit
@@ -83,17 +93,40 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The installer runs as root via `curl | sudo bash`.
       - run: >-
           shellcheck bin/* deploy/install.sh deploy/debian/postinst
           .github/scripts/*.sh
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: zizmor@1.33.1
+      # actionlint checks the syntax, the expressions and (with shellcheck) every `run:`
+      # script; zizmor what an attacker could use. Offline, so the same tree always gets
+      # the same grade.
+      - name: Lint the workflows
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v$VERSION/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          zizmor --offline .github
 
+  # A tag that cannot be released stops here: `image` and `deb` wait for this job, and
+  # everything that publishes waits for them.
   version:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Tag matches Cargo.toml version
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
@@ -101,14 +134,20 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
             exit 1
           fi
+      - name: The release has notes
+        run: |
+          bin/release-notes "${GITHUB_REF_NAME#v}" >/dev/null \
+            || { echo "::error::no release notes for $GITHUB_REF_NAME"; exit 1; }
 
   # Build the image natively per arch and smoke it (healthz, OAuth, bash, job
   # kill) on every run, PRs included, beside the gate jobs instead of after them.
   # On a tag, the smoked image is pushed by digest, with no tag; `image-publish`
   # stitches the digests into one multi-arch tag once every gate job is green.
   image:
-    needs: [changes]
-    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+    needs: [changes, version]
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.build != 'false'
+      && contains(fromJSON('["success", "skipped"]'), needs.version.result) }}
     strategy:
       matrix:
         # PRs build amd64 only; `main` and tags build both arches.
@@ -124,6 +163,8 @@ jobs:
       IMAGE: ghcr.io/developerz-ai/mcp-ssh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build (local)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -131,8 +172,8 @@ jobs:
           context: .
           load: true
           tags: mcp-ssh:smoke
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          cache-from: ${{ !startsWith(github.ref, 'refs/tags/') && format('type=gha,scope={0}', matrix.arch) || '' }}
+          cache-to: ${{ !startsWith(github.ref, 'refs/tags/') && format('type=gha,mode=max,scope={0}', matrix.arch) || '' }}
       - name: Smoke test
         env:
           MCP_SSH_USER: smoke
@@ -156,6 +197,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+      # The builder still holds every layer of the image just smoked.
       - if: startsWith(github.ref, 'refs/tags/v')
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -164,7 +206,6 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.arch }}
       - if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p digests
@@ -181,8 +222,10 @@ jobs:
   # Built and smoke-tested on every run (PRs too) so a broken package is caught
   # before a tag; only `release` publishes it, once every gate job is green.
   deb:
-    needs: [changes]
-    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+    needs: [changes, version]
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.build != 'false'
+      && contains(fromJSON('["success", "skipped"]'), needs.version.result) }}
     strategy:
       matrix:
         # 22.04 (glibc 2.35): cargo-deb's `$auto` depends on the build host's
@@ -195,8 +238,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }} # zizmor: ignore[cache-poisoning] a tag skips it
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-deb
@@ -217,6 +263,10 @@ jobs:
             MCP_SSH_USER=smoke MCP_SSH_PASS=smoke-pass \
               .github/scripts/smoke.sh http://127.0.0.1:1337 || { cat /tmp/serve.log; exit 1; }
           '
+      # The same package under a real systemd: a fresh install, the upgrade from the latest
+      # release started from inside the service, rollbacks. About two minutes.
+      - name: Install, upgrade and roll back on systemd
+        run: .github/scripts/systemd.sh target/debian/*.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deb-${{ matrix.arch }}
@@ -257,7 +307,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      # Sign the attestation with this run's identity, and store it.
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: deb-*
@@ -265,11 +321,17 @@ jobs:
           merge-multiple: true
       # install.sh refuses a .deb it can't verify against this file.
       - run: cd dist && sha256sum -- *.deb > SHA256SUMS && cat SHA256SUMS
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          files: |
-            dist/*.deb
-            dist/SHA256SUMS
+          subject-path: dist/*.deb
+      # Last, and only visible once every file is up: gh publishes the draft it uploads to.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bin/release-notes "${GITHUB_REF_NAME#v}" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
 
   image-publish:
     needs: [version, fmt, check, audit, shellcheck, deb, image]
@@ -279,6 +341,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # Sign the attestation with this run's identity, and store it.
+      id-token: write
+      attestations: write
     env:
       IMAGE: ghcr.io/developerz-ai/mcp-ssh
     steps:
@@ -305,6 +370,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
       - name: Publish multi-arch manifest
+        id: publish
         working-directory: digests
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
@@ -314,4 +380,11 @@ jobs:
           while IFS= read -r tag; do [ -n "$tag" ] && args+=(-t "$tag"); done <<<"$TAGS"
           while IFS= read -r a; do [ -n "$a" ] && args+=(--annotation "$a"); done <<<"$ANNOTATIONS"
           for digest in *; do args+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/index.json" "${args[@]}"
+          digest="$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/index.json")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # The index names both arches' images by digest, so this covers them too.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}

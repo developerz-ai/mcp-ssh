@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex;
 
-use super::signal::{Probe, probe_persisted};
+use super::signal::{Probe, persisted_group, probe_leftovers, probe_persisted};
 use super::store::ReapRow;
 use super::{Job, JobId, JobRepo, JobState};
 use crate::db::now_unix;
@@ -42,11 +42,16 @@ pub(super) fn spawn_reaper(
     });
 }
 
-/// One full pass: reconcile untracked `running` rows, purge aged-out jobs, compact
-/// the logs of finished survivors, sweep orphan log files, and drop expired OAuth
-/// state.
-async fn reaper_pass(jobs: &Mutex<HashMap<JobId, Arc<Job>>>, repo: &JobRepo, dir: &Path) {
+/// One full pass: reconcile untracked `running` rows, settle finished ones, purge
+/// aged-out jobs, compact the logs of finished survivors, sweep orphan log files, and
+/// drop expired OAuth state.
+pub(super) async fn reaper_pass(
+    jobs: &Mutex<HashMap<JobId, Arc<Job>>>,
+    repo: &JobRepo,
+    dir: &Path,
+) {
     reconcile_untracked(jobs, repo).await;
+    settle_finished(jobs, repo).await;
     reap_once(jobs, repo, dir, RETENTION_SECS).await;
     compact_once(jobs, repo, dir, TRIM_AGED_AFTER_SECS).await;
     reap_orphans(repo, dir, RETENTION_SECS).await;
@@ -103,6 +108,40 @@ pub(super) async fn reconcile_untracked(jobs: &Mutex<HashMap<JobId, Arc<Job>>>, 
     }
 }
 
+/// Bring the rows of finished jobs up to date. A tracked job whose finish could not
+/// be written (a full disk) still reads `running`: record it now. And a finished row
+/// whose group is gone stops naming it: one an older version wrote, or whose
+/// leftovers outlived the process that watched them.
+async fn settle_finished(jobs: &Mutex<HashMap<JobId, Arc<Job>>>, repo: &JobRepo) {
+    let rows = match repo.reap_rows().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "reaper: querying jobs to settle failed");
+            return;
+        }
+    };
+    let mut gone: Vec<JobId> = Vec::new();
+    for row in rows {
+        if !row.running {
+            if row.pgid.is_some() && !group_may_be_writing(&row) {
+                gone.push(row.id);
+            }
+            continue;
+        }
+        let tracked = jobs.lock().await.get(&row.id).cloned();
+        if let Some(job) = tracked {
+            let state = job.state.lock().await.clone();
+            if !matches!(state, JobState::Running) {
+                let left = job.leftovers().await;
+                repo.finish(&row.id, &job.log_path, &state, left).await;
+            }
+        }
+    }
+    if let Err(error) = repo.forget_groups(gone).await {
+        tracing::warn!(%error, "reaper: forgetting finished jobs' groups failed");
+    }
+}
+
 /// Whether a row's job is running right now. The in-memory map is the authority
 /// for a job this process tracks; for one it doesn't, the persisted status.
 async fn is_running(jobs: &Mutex<HashMap<JobId, Arc<Job>>>, row: &ReapRow) -> bool {
@@ -113,17 +152,15 @@ async fn is_running(jobs: &Mutex<HashMap<JobId, Arc<Job>>>, row: &ReapRow) -> bo
     }
 }
 
-/// True unless a row's process group is provably gone. A finished status is not
-/// proof the log is closed: the job's shell re-points stdout/stderr at the log
+/// True unless a finished job's process group is provably gone. A finished status is
+/// not proof the log is closed: the job's shell re-points stdout/stderr at the log
 /// (`exec >>log 2>&1`, see `JobStore::run`), so a descendant left running holds
 /// that same append fd. Trimming renames a fresh file over the path and eviction
 /// unlinks it — either way every later line lands in a file nobody can read. An
 /// unknown probe is treated as "may still be writing".
 fn group_may_be_writing(row: &ReapRow) -> bool {
-    !matches!(
-        probe_persisted(row.pgid, row.boot_id.as_deref()),
-        Probe::Gone
-    )
+    persisted_group(row.pgid, row.boot_id.as_deref())
+        .is_some_and(|pgid| !matches!(probe_leftovers(pgid), Probe::Gone))
 }
 
 /// Delete log files with no matching `jobs` row (orphans from a crash or a manually

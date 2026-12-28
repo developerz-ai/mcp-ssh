@@ -1,8 +1,3 @@
-# developerz-ai/mcp-ssh
+# AGENTS.md
 
-> Pointer — established by the developerz.ai maintainer agent for the maintainers of this repository. Two names, ONE brain.
-
-This repository's brain is [`CLAUDE.md`](CLAUDE.md) — read it before
-you touch anything here. `AGENTS.md` exists because some agents look for this name
-first; it is a pointer, never a second copy, because two brains drift and the reader
-cannot tell which one is current.
+Read [`CLAUDE.md`](CLAUDE.md) before you touch anything here: it is the one source of instructions for this repository. This file only points there, so the two cannot drift.

@@ -1,9 +1,28 @@
 //! Polling a job: status + one newest-first page of its output, from the live
-//! log while it exists, else from the tail saved in its row.
+//! log while it exists, else from the tail saved in its row. And waiting for one
+//! to finish, so a caller need not poll in a loop.
+use std::time::Duration;
+
 use super::log::{DEFAULT_PAGE, TailBudget, read_tail};
 use super::{JobError, JobId, JobState, JobStore, TailPage, store};
 
 impl JobStore {
+    /// Wait until job `id` has finished, or `limit` has passed. Returns at once for
+    /// an unknown id, or a job this process doesn't track (nothing here would see
+    /// it end). Finished means the command itself: what it left running
+    /// (`server &`) is not waited for. A [`poll`](Self::poll) right after reports
+    /// the final state. Dropping the future leaves nothing behind.
+    pub async fn wait(&self, id: &JobId, limit: Duration) {
+        // Bind the lookup to a local so the `jobs` guard is released at this `;`.
+        let tracked = self.jobs.lock().await.get(id).cloned();
+        let Some(job) = tracked else {
+            return;
+        };
+        let mut done = job.done.clone();
+        // An error is a supervisor that is gone: nothing left to wait for.
+        let _ = tokio::time::timeout(limit, done.wait_for(|&done| done)).await;
+    }
+
     /// Status + one newest-first page of a job's log ending at byte `cursor`
     /// (`None` = the latest output). `Ok(None)` means the id is unknown.
     pub async fn poll(
@@ -31,12 +50,13 @@ impl JobStore {
                 Err(error) => return Err(JobError::Log(error)),
             };
             // Once finished, the row is the record: another writer (`mcp-ssh job
-            // kill`) may have decided the final state. Fall back to memory only if
-            // the row can't be read.
+            // kill`) may have decided the final state. Memory answers while the row
+            // can't be read or still says `running`: the supervisor wakes waiters
+            // before it writes the row.
             let state = match state {
                 JobState::Running => state,
                 finished => match self.repo.find(id).await {
-                    Ok(Some(row)) => row.state,
+                    Ok(Some(row)) if !matches!(row.state, JobState::Running) => row.state,
                     _ => finished,
                 },
             };

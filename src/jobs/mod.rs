@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 mod id;
 mod log;
@@ -27,9 +27,9 @@ pub use id::JobId;
 pub use log::TailPage;
 pub(crate) use pgid::ProcessGroupId;
 use reaper::spawn_reaper;
-pub use shell::Shell;
-use signal::kill_job;
+pub use shell::{Shell, scrub_env};
 pub(crate) use signal::{KillOutcome, kill_persisted};
+use signal::{Probe, kill_job, probe_leftovers};
 pub use status::JobStatus;
 pub(crate) use store::{JobRepo, JobRow};
 
@@ -67,17 +67,32 @@ pub const MAX_LIST_PAGE: usize = 200;
 struct Job {
     log_path: PathBuf,
     /// Process group to signal on kill. The child leads its own group, so this
-    /// equals its pid (see `run`). `None` only if the OS withheld a pid.
-    pgid: Option<ProcessGroupId>,
+    /// equals its pid (see `run`). `None` if the OS withheld a pid, and for a
+    /// finished job once the group is gone (see [`Job::leftovers`]).
+    pgid: Mutex<Option<ProcessGroupId>>,
     /// Launched through an interactive bash, which ignores `SIGTERM` — killing it
     /// takes a different escalation (see `signal::Kill`).
     interactive: bool,
     state: Arc<Mutex<JobState>>,
+    /// Turns `true` once `state` is final (see `JobStore::wait`). The supervisor
+    /// holds the sender.
+    done: watch::Receiver<bool>,
     /// Why this job is being killed, set before the first signal. The waiter
     /// records it as the job's final error instead of a bare "killed by signal".
     /// Withdrawn again by a kill the group outlived (see `signal::kill`), so it
     /// never names a kill that did not end the job.
     kill_reason: Mutex<Option<&'static str>>,
+}
+
+impl Job {
+    /// What a *finished* job left running (`server &`): its group, while that holds
+    /// a process. Once it doesn't, the group is forgotten for good: the kernel may
+    /// give the number to anyone, and nothing may signal it for this job again.
+    async fn leftovers(&self) -> Option<ProcessGroupId> {
+        let mut pgid = self.pgid.lock().await;
+        *pgid = pgid.filter(|&pgid| !matches!(probe_leftovers(pgid), Probe::Gone));
+        *pgid
+    }
 }
 
 /// Result of starting a command.
@@ -176,6 +191,8 @@ impl JobStore {
         interactive_shell: Shell,
         db: crate::db::Db,
     ) -> std::io::Result<Self> {
+        // Each job's shell opens its log by this path from the job's own `cwd`.
+        let dir = std::path::absolute(dir)?;
         create_private_dir(&dir)?;
         let jobs: Arc<Mutex<HashMap<JobId, Arc<Job>>>> = Arc::new(Mutex::new(HashMap::new()));
         let repo = JobRepo::new(db);

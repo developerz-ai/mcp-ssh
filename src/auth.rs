@@ -3,16 +3,19 @@
 //! username/password is accepted only by the `/authorize` consent form (see
 //! `check_login`), never here. On failure, return a 401 whose challenge points
 //! clients at the OAuth metadata so they can start the flow.
+use std::pin::Pin;
+
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Request, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE},
     },
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
+use http_body::Body as _;
 
 use crate::config::Password;
 use crate::oauth::{AuthState, base_url, hash_token};
@@ -55,31 +58,79 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+/// Largest `/mcp` request body: the limit rmcp enforces on what it is handed (a test
+/// holds the two together).
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
 /// Middleware guarding `/mcp`. Only a valid OAuth bearer token lets a request
 /// through, carrying the [`Agent`](crate::agent::Agent) it was issued to as a request extension (the
 /// tools attribute jobs to it). A token store that can't answer is a 503 (retry),
 /// not a 401 — a 401 would send every client back through the login flow during
-/// a DB blip. A streaming response keeps checking its token for as long as it
-/// stays open.
-pub async fn require_auth(State(st): State<AuthState>, mut req: Request, next: Next) -> Response {
-    if let Some(token) = bearer(req.headers()) {
-        let token_hash = hash_token(token);
-        match st.store.authenticate(&token_hash).await {
-            Ok(Some(agent)) => {
-                req.extensions_mut().insert(agent);
-                let response = next.run(req).await;
-                return revalidate::end_when_revoked(
-                    response,
-                    st.store,
-                    token_hash,
-                    st.revalidate_every,
-                );
-            }
-            Ok(None) => {}
-            Err(_) => return unavailable(),
+/// a DB blip.
+///
+/// The token is checked before the body is read, so nobody else can make the server
+/// hold one, and again once it has all arrived: a body can take minutes, and a
+/// request opened before a revocation must not run after it. A streaming response
+/// keeps checking for as long as it stays open.
+pub async fn require_auth(State(st): State<AuthState>, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let refused = |headers| unauthorized(st.public_url.as_deref(), headers);
+    let Some(token_hash) = bearer(&parts.headers).map(hash_token) else {
+        return refused(&parts.headers);
+    };
+    match st.store.validate_hash(&token_hash).await {
+        Ok(true) => {}
+        Ok(false) => return refused(&parts.headers),
+        Err(_) => return unavailable(),
+    }
+    let body = match read_body(body).await {
+        Ok(body) => body,
+        Err(error) => return (error.status(), error.to_string()).into_response(),
+    };
+    match st.store.authenticate(&token_hash).await {
+        Ok(Some(agent)) => parts.extensions.insert(agent),
+        Ok(None) => return refused(&parts.headers),
+        Err(_) => return unavailable(),
+    };
+    let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    revalidate::end_when_revoked(response, st.store, token_hash, st.revalidate_every)
+}
+
+/// Why a request body was not taken; the message is the reply.
+#[derive(Debug, thiserror::Error)]
+enum BodyError {
+    #[error("Payload Too Large: request body exceeds {MAX_BODY} bytes")]
+    TooLarge,
+    #[error("Bad Request: the request body broke off")]
+    Incomplete,
+}
+
+impl BodyError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Incomplete => StatusCode::BAD_REQUEST,
         }
     }
-    unauthorized(st.public_url.as_deref(), req.headers())
+}
+
+/// The whole request body. One announced as too large is refused before any of it is
+/// read. No deadline: a slow upload is a legitimate one.
+async fn read_body(mut body: Body) -> Result<Bytes, BodyError> {
+    if body.size_hint().lower() > MAX_BODY as u64 {
+        return Err(BodyError::TooLarge);
+    }
+    let mut read = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let Ok(data) = frame.map_err(|_| BodyError::Incomplete)?.into_data() else {
+            continue; // trailers
+        };
+        if data.len() > MAX_BODY - read.len() {
+            return Err(BodyError::TooLarge);
+        }
+        read.extend_from_slice(&data);
+    }
+    Ok(read.into())
 }
 
 fn unavailable() -> Response {
@@ -109,6 +160,9 @@ fn unauthorized(public_url: Option<&str>, headers: &HeaderMap) -> Response {
     }
     response
 }
+
+#[cfg(test)]
+mod guard_tests;
 
 #[cfg(test)]
 mod tests {

@@ -382,13 +382,23 @@ fn a_broken_pass_line_is_reported_without_its_value() {
         "pass = hunter2-secret",
         "pass = \"hunter2-secret",
         "pass = 'hunter2-secret",
+        // Well-formed TOML of the wrong type: serde's message quotes the value.
+        "pass = 80085",
+        "pass = 80085.5",
+        "pass = 1980-08-05",
+        "inline_timeout_secs = \"hunter2-secret\"",
+        "inline_timeout_secs = \"`hunter2-secret`\"",
+        // The key itself starts the line, so the error's span does too.
+        "hunter2-secret",
     ] {
         std::fs::write(&cfg_path, format!("user = \"u\"\n{line}\n")).unwrap();
         let err = Config::from_env(&creds_env(&cfg_path, &[])).unwrap_err();
         let shown = err.to_string();
         assert!(matches!(err, ConfigError::Parse(_)), "{shown}");
-        assert!(!shown.contains("hunter2"), "{shown}");
-        assert!(shown.contains("line 2"), "{shown}");
+        for secret in ["hunter2", "80085", "1980"] {
+            assert!(!shown.contains(secret), "{line}: {shown}");
+        }
+        assert!(shown.contains("line 2"), "{line}: {shown}");
     }
 }
 

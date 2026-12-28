@@ -16,7 +16,7 @@ Downloads the latest release for your arch (amd64 or arm64), verifies it against
 curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash
 ```
 
-Re-running it updates the binary, re-applies your answers and restarts the service so they take effect. Source: [`deploy/install.sh`](../deploy/install.sh).
+Re-running it updates the binary, asks again and restarts the service; to only update, see [Upgrade](#-upgrade). Source: [`deploy/install.sh`](../deploy/install.sh).
 
 ### By hand
 
@@ -38,12 +38,45 @@ curl -fsS http://127.0.0.1:1337/.well-known/oauth-authorization-server
 
 The `.deb` installs the binary and a systemd unit, creates the `mcp-ssh` system user/group the unit runs as (home `/home/mcp-ssh`, shell `bash` so `interactive=true` finds a `~/.bashrc`), and creates `/etc/mcp-ssh` (`0750`, owned by `mcp-ssh`). `set-auth` writes `/etc/mcp-ssh/config.toml` (`0600`). The by-hand path grants **no** sudo — see [Self-management](#self-management-the-agent-has-sudo-by-default).
 
+Releases after 2.2.0 carry signed build provenance. To check a download, with the `gh` CLI logged in (`gh auth login`, needed even for public files):
+
+```bash
+gh attestation verify mcp-ssh_X.Y.Z-1_amd64.deb --repo developerz-ai/mcp-ssh --source-ref refs/tags/vX.Y.Z
+```
+
+## 📦 Upgrade
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash -s -- --upgrade
+```
+
+No questions, so an agent or a cron job can run it. It verifies the checksum, replaces the package, restarts the service and waits for `/healthz`; if the new version doesn't come up it prints the server's log and exits non-zero. Config, env file, drop-ins and sudoers stay as they are. It restarts nothing when there is nothing new, and leaves a service that is stopped *and* disabled that way. `--version X.Y.Z` picks a release instead of the latest (2.0.0 or later: older ones have no `SHA256SUMS`).
+
+**From the agent's own shell it works too.** The restart kills that shell, so the work happens in a unit of its own, `mcp-ssh-upgrade.service`: the connection drops, every running job ends, and after reconnecting the result is in
+
+```bash
+sudo journalctl -u mcp-ssh-upgrade -o cat -n 20
+```
+
+By hand: `sudo dpkg -i mcp-ssh_*.deb`, then `sudo systemctl daemon-reload && sudo systemctl restart mcp-ssh`. The package itself restarts nothing.
+
+### Roll back
+
+The same command with the release to go back to:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash -s -- --upgrade --version X.Y.Z
+```
+
+If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (the newest two are kept). [Restore](#backup-and-restore) that file, but run the command above in place of `systemctl start`. What was written since the upgrade is lost.
+
 ## 🩺 Verify / debug with curl
 
 All checks hit the loopback bind (`127.0.0.1:1337`); swap in `https://your-host` once the proxy is up.
 
 ```bash
-# 1. liveness ⇒ server is up; discovery JSON ⇒ the OAuth login surface is up
+# 1. health ⇒ server is up and can read its database (503 if it can't);
+#    discovery JSON ⇒ the OAuth login surface is up
 curl -fsS http://127.0.0.1:1337/healthz && echo # → ok
 curl -fsS http://127.0.0.1:1337/.well-known/oauth-authorization-server | jq .
 
@@ -70,11 +103,16 @@ curl -sS -D - -o /dev/null -X POST http://127.0.0.1:1337/mcp \
 
 Discovery 404s behind your proxy ⇒ it isn't forwarding `/.well-known/*`, `/authorize`, `/token`, `/register` (see [Connect a client](#-connect-a-client)). Logs: `journalctl -u mcp-ssh -e`.
 
+> Alert on `/healthz`, but don't restart on it: a slow disk is enough for a 503, and a restart kills every running job.
+
 ## 🔧 systemd
 
 The packaged unit ([`deploy/mcp-ssh.service`](../deploy/mcp-ssh.service)) runs `mcp-ssh serve` as the dedicated `mcp-ssh` user. Notable settings:
 
 - `StateDirectory=mcp-ssh` + `StateDirectoryMode=0700` — `/var/lib/mcp-ssh` is private to the service user, and the server creates the DB and job logs `0600` itself. There is deliberately no `UMask=`: agent commands (and their `sudo` children) inherit the service's umask, so a restrictive one would make files the agent writes elsewhere owner-only.
+- `Type=notify` — `systemctl start` returns once the server listens, and fails if it doesn't come up. `ExecStart` must stay the binary itself, or a script that `exec`s it.
+- `WatchdogSec=300` — a server that hangs for 5 minutes is restarted. `Restart=always` with no start limit: it is often the only way in, so systemd never gives up on it; `systemctl stop` still stops it.
+- `OOMPolicy=continue` — a job the kernel kills for its memory use takes only itself down.
 - `KillMode=control-group` — stopping or restarting the service kills **every** process it started, background jobs included. Jobs do not outlive a restart.
 - `TimeoutStopSec=20` — the server drains in-flight requests for up to 10 s on SIGTERM, then exits; systemd SIGKILLs at 20 s.
 - `NoNewPrivileges=false`, no `ProtectSystem` — so the agent can self-manage via `sudo` (below).
@@ -98,8 +136,8 @@ journalctl -u mcp-ssh -f          # follow logs
 
 **By design, the agent's shell is full-power.** The shipped unit sets
 `NoNewPrivileges=false` and the installer grants the run user
-`NOPASSWD:ALL` in `/etc/sudoers.d/mcp-ssh`, so the agent can install its own
-updates, restart itself, and manage the host as root. That means **anyone who
+`NOPASSWD:ALL` in `/etc/sudoers.d/mcp-ssh`, so the agent can [install its own
+updates](#-upgrade), restart itself, and manage the host as root. That means **anyone who
 authenticates to `/mcp` can run anything as root** — keep the password strong and
 TLS in front.
 
@@ -200,20 +238,25 @@ sudo nginx -t && sudo systemctl reload nginx
 ## 🐳 Docker
 
 ```bash
+# mcp-ssh.env, chmod 600 (values are taken as they are: no quotes):
+#   MCP_SSH_USER=admin
+#   MCP_SSH_PASS=…
+#   MCP_SSH_ALLOWED_HOSTS=localhost,127.0.0.1,your-host.example.com
+#   MCP_SSH_PUBLIC_URL=https://your-host.example.com
 docker run -d --name mcp-ssh \
   -p 127.0.0.1:1337:1337 \
   -v mcp-ssh-state:/var/lib/mcp-ssh \
-  -e MCP_SSH_USER=admin \
-  -e MCP_SSH_PASS=secret \
-  -e MCP_SSH_ALLOWED_HOSTS=localhost,127.0.0.1,your-host.example.com \
-  -e MCP_SSH_PUBLIC_URL=https://your-host.example.com \
+  --env-file mcp-ssh.env \
   ghcr.io/developerz-ai/mcp-ssh:latest
 ```
 
+- **Keep the password off the command line** (`-e MCP_SSH_PASS=…`): it would stay in your shell history and show in `ps`. A `config.toml` mounted at `/etc/mcp-ssh/config.toml` works as well, but the agent runs as the user that reads it, so it can read the password there. The image keeps an env file's password from it.
+- **Don't add `--init`** (compose: `init: true`): Docker's init shows the password to every command the agent runs. The image has its own init, which doesn't. Under `--security-opt no-new-privileges` the health check shows it too: add `--no-healthcheck`.
+- **Open a shell with `docker exec -it -e MCP_SSH_PASS= mcp-ssh bash`**: anything `docker exec` starts otherwise carries the password, readable by the agent while it runs.
 - The image binds `0.0.0.0:1337` **inside** the container (`MCP_SSH_BIND`) — loopback there is unreachable from `-p`. That non-loopback bind makes `MCP_SSH_ALLOWED_HOSTS` **required**: the server refuses to start without it. Keep `-p 127.0.0.1:…` so the host only exposes it on loopback.
 - `-v mcp-ssh-state:/var/lib/mcp-ssh` keeps OAuth tokens, registered clients and job history across `docker rm` / image upgrades. Without it every recreate logs clients out.
 - The image has a `HEALTHCHECK` on `/healthz` (`docker ps` shows `healthy`).
-- Images are multi-arch (`linux/amd64`, `linux/arm64`).
+- Images are multi-arch (`linux/amd64`, `linux/arm64`) and carry build provenance, like the `.deb` (releases after 2.2.0): `gh attestation verify oci://ghcr.io/developerz-ai/mcp-ssh:X.Y.Z --repo developerz-ai/mcp-ssh --source-ref refs/tags/vX.Y.Z`.
 
 Then point Caddy/nginx at `127.0.0.1:1337` exactly as above. Note: inside a container the "host" the agent controls is **the container**, not the VPS.
 
@@ -253,9 +296,28 @@ It's **auto-created on first run** in WAL mode; SQLite is compiled into the
 binary (`rusqlite` bundled), so there's no system `libsqlite` to install. Because tokens survive a restart, clients stay
 logged in across service restarts and self-updates.
 
-**Backup:** it's a normal SQLite file — `sqlite3 /var/lib/mcp-ssh/mcp-ssh.db '.backup /path/backup.db'`
-(or just copy the file while the service is stopped). Losing it only forces a
-re-login and drops job history; nothing else depends on it.
+Losing it only forces a re-login and drops job history; nothing else depends on it.
+
+#### Backup and restore
+
+```bash
+sudo mcp-ssh backup /var/backups/mcp-ssh-$(date +%F).db   # while the server runs; never overwrites a file
+```
+
+Use this, not `sqlite3` or `cp`, on a running server. If `MCP_SSH_DB` is set only in the service's env file, pass it: `sudo MCP_SSH_DB=… mcp-ssh backup …`.
+
+```bash
+sudo systemctl stop mcp-ssh
+# a leftover WAL would be replayed over the restored file
+sudo rm -f /var/lib/mcp-ssh/mcp-ssh.db-wal /var/lib/mcp-ssh/mcp-ssh.db-shm
+sudo install -m 600 /var/backups/mcp-ssh-2026-01-31.db /var/lib/mcp-ssh/mcp-ssh.db
+sudo chown --reference=/var/lib/mcp-ssh /var/lib/mcp-ssh/mcp-ssh.db
+sudo systemctl start mcp-ssh
+# the copy brings back logins revoked since it was made: end every login
+sudo mcp-ssh sessions --revoke
+```
+
+From the agent's own shell, `stop` would end the rest: put the commands in a script outside `/tmp` and start it with `sudo systemd-run --collect bash /path/to/script`.
 
 ## ⚠️ Hardening checklist
 
@@ -271,13 +333,13 @@ re-login and drops job history; nothing else depends on it.
 
 Once `https://your-host/mcp` is live:
 
-- **GUI MCP clients** (Claude desktop/web) — add the URL; the client discovers
+- **Clients with a browser** (Claude desktop/web, the `claude` CLI through `/mcp`) — add the URL; the client discovers
   `/.well-known/oauth-authorization-server`, drives the **OAuth 2.1** flow in a browser, and
   you log in with your `set-auth` credentials on mcp-ssh's consent page (it shows where the
   code will be sent; a code is issued only when that form is submitted). `/mcp` is **bearer-only**; there is no HTTP Basic
   fallback on this endpoint.
 
-- **Headless / CLI clients** (the `claude` CLI, curl, scripts) have no browser to run the
+- **Headless clients** (curl, scripts, the `claude` CLI on a server) have no browser to run the
   flow. Mint a bearer token non-interactively with [`bin/mcp-token`](../bin/mcp-token) — it
   runs the same Authorization-Code + PKCE flow against a running server using your
   `MCP_SSH_USER`/`MCP_SSH_PASS` — then pass it as a header:
@@ -297,6 +359,8 @@ Once `https://your-host/mcp` is live:
 
 - **Logging everyone out** — `sudo mcp-ssh sessions` summarises live logins (counts and
   expiries, never token values); `sudo mcp-ssh sessions --revoke` ends every one of them.
-  Every `set-auth` run revokes every session too (restart the service to apply the new credentials).
+  Every `set-auth` run revokes every session too. Restart the service to apply the new
+  credentials, then run `sudo mcp-ssh sessions --revoke` to end any login made before the
+  restart. Do the same after changing `MCP_SSH_PASS`: that alone ends no session.
 
 Tool reference → [usage.md](usage.md).

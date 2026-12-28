@@ -9,6 +9,10 @@
 //! - `bin/stop` kills the pid `bin/dev` recorded even when that pid is the
 //!   server itself: without cargo-watch, `exec cargo run -- serve` execs the
 //!   built binary in place, leaving ps args `target/debug/mcp-ssh serve`.
+//! - `bin/dev` and `bin/mcp-token` read `.env` without letting it override the
+//!   environment; `bin/mcp-token` keeps secrets off every command line.
+//! - `bin/release` prepares the next version in the working tree, commits nothing, and changes
+//!   nothing when it refuses; `bin/release-notes` turns a changelog page into a release's body.
 //!
 //! The scripts are driven for real: each test copies them into a sandbox with
 //! a stub `cargo` first on PATH that refuses to run from anywhere but the
@@ -48,8 +52,25 @@ case "$*" in
 esac
 "#;
 
-/// A throwaway repo: `bin/{setup,check,stop}` + `.env.example` copied from the
-/// real checkout, a stub `cargo` on PATH, and a directory that is
+/// Test double for `curl` in bin/mcp-token: answers each step of the login and records what a
+/// process list would show (argv) apart from what arrived on stdin.
+const STUB_CURL: &str = r#"#!/bin/sh
+echo "$*" >> "$CURL_ARGV"
+case "$*" in
+  *"/register "*) echo '{"client_id":"fixture-client"}' ;;
+  "-fsS -G "*) echo '<input type="hidden" name="csrf_token" value="fixture-csrf">' ;;
+  *"/authorize "*)
+    cat >> "$CURL_STDIN"
+    printf '302 http://localhost/cb?code=fixture-code'
+    ;;
+  *"/token "*)
+    cat >> "$CURL_STDIN"
+    echo '{"access_token":"fixture-token"}'
+    ;;
+esac
+"#;
+
+/// A throwaway repo: the `bin/` scripts + `.env.example` copied from the real checkout, a stub `cargo` on PATH, and a directory that is
 /// deliberately not the repo root to run the scripts from.
 struct Sandbox {
     _temp: TempDir, // owns sandbox cleanup
@@ -74,22 +95,31 @@ impl Sandbox {
         // Isolate tool selection completely, including from installed rustup proxies.
         for name in [
             "bash", "dirname", "cp", "chmod", "cat", "rm", "ps", "pgrep", "awk", "nproc", "sed",
+            "mkdir", "grep", "tr", "cut", "openssl", "head", "tail", "date", "mktemp", "cmp",
+            "git", "perl",
         ] {
             std::os::unix::fs::symlink(format!("/usr/bin/{name}"), stub_dir.join(name))
                 .expect("link sandbox utility");
         }
-        for script in ["setup", "check", "stop"] {
+        for script in [
+            "setup",
+            "check",
+            "stop",
+            "dev",
+            "mcp-token",
+            "release",
+            "release-notes",
+        ] {
             let src = Path::new(REPO_ROOT).join("bin").join(script);
             let dst = repo.join("bin").join(script);
             fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {src:?} into sandbox: {e}"));
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))
                 .expect("make sandbox script executable");
         }
-        fs::copy(
-            Path::new(REPO_ROOT).join("bin/resources.sh"),
-            repo.join("bin/resources.sh"),
-        )
-        .expect("copy bin/resources.sh into sandbox");
+        for sourced in ["bin/resources.sh", "bin/env.sh"] {
+            fs::copy(Path::new(REPO_ROOT).join(sourced), repo.join(sourced))
+                .unwrap_or_else(|e| panic!("copy {sourced} into sandbox: {e}"));
+        }
         fs::copy(
             Path::new(REPO_ROOT).join(".env.example"),
             repo.join(".env.example"),
@@ -121,8 +151,13 @@ impl Sandbox {
     }
 
     fn run_path(&self, path: &str, env: &[(&str, &str)]) -> Output {
+        self.run_args(path, &[], env)
+    }
+
+    fn run_args(&self, path: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new("/bin/bash")
             .arg(self.repo.join(path))
+            .args(args)
             .current_dir(&self.foreign)
             .env_clear()
             .env("PATH", &self.stub_dir)
@@ -661,5 +696,452 @@ fn stop_kills_the_serve_pid_bin_dev_records() {
     assert!(
         !pid_file.exists(),
         "bin/stop must remove .local/dev.pid once it stopped the server"
+    );
+}
+
+/// A `.env` that names somebody else's server and login.
+const OTHER_ENV: &str = "MCP_SSH_USER=file-user\nMCP_SSH_PASS=file-pass\n\
+    MCP_SSH_URL=http://file.example:1\nMCP_SSH_BIND=127.0.0.1:2\n";
+
+/// Runs bin/mcp-token against the curl stub: the token it printed, the argv lines curl was given,
+/// and everything curl read on stdin.
+fn mint(dotenv: &str, env: &[(&str, &str)]) -> (String, String, String) {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.repo.join(".env"), dotenv).unwrap();
+    let curl = sandbox.stub_dir.join("curl");
+    fs::write(&curl, STUB_CURL).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let argv = sandbox.foreign.join("argv");
+    let stdin = sandbox.foreign.join("stdin");
+    let mut vars = vec![
+        ("CURL_ARGV", argv.to_str().unwrap()),
+        ("CURL_STDIN", stdin.to_str().unwrap()),
+    ];
+    vars.extend(env);
+    let output = sandbox.run_path("bin/mcp-token", &vars);
+    assert!(
+        output.status.success(),
+        "bin/mcp-token failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        fs::read_to_string(argv).unwrap(),
+        fs::read_to_string(stdin).unwrap(),
+    )
+}
+
+/// Every request of one login went to `base`.
+fn assert_target(argv: &str, base: &str) {
+    assert_eq!(argv.lines().count(), 4, "{argv}");
+    for call in argv.lines() {
+        assert!(call.contains(&format!("{base}/")), "not to {base}: {call}");
+    }
+}
+
+#[test]
+fn mcp_token_prefers_the_environment_to_dotenv() {
+    let (token, argv, stdin) = mint(
+        OTHER_ENV,
+        &[
+            ("MCP_SSH_USER", "given-user"),
+            ("MCP_SSH_PASS", "given 'pass' $HOME"),
+            ("MCP_SSH_URL", "http://given.example:9"),
+        ],
+    );
+    assert_eq!(token, "fixture-token\n");
+    assert_target(&argv, "http://given.example:9");
+    assert!(argv.contains("username=given-user"), "{argv}");
+    assert!(stdin.contains("given 'pass' $HOME"), "{stdin}");
+    assert!(!stdin.contains("file-pass"), "{stdin}");
+}
+
+#[test]
+fn mcp_token_reads_dotenv_for_what_the_environment_leaves_out() {
+    let (_, argv, stdin) = mint(OTHER_ENV, &[]);
+    assert_target(&argv, "http://file.example:1");
+    assert!(argv.contains("username=file-user"), "{argv}");
+    assert!(stdin.contains("file-pass"), "{stdin}");
+}
+
+/// The bind and port name the server too: an explicit one is not redirected by `.env`'s URL,
+/// which would send the explicit password to another host.
+#[test]
+fn mcp_token_targets_the_bind_the_server_was_given() {
+    let login = "MCP_SSH_USER=u\nMCP_SSH_PASS=p\n";
+    for (dotenv, env, base) in [
+        (
+            OTHER_ENV,
+            Some(("MCP_SSH_BIND", "127.0.0.1:8")),
+            "http://127.0.0.1:8",
+        ),
+        (OTHER_ENV, Some(("MCP_SSH_PORT", "8")), "http://127.0.0.1:8"),
+        (login, None, "http://127.0.0.1:1337"),
+        (
+            &format!("{login}MCP_SSH_BIND=127.0.0.2:7\n"),
+            None,
+            "http://127.0.0.2:7",
+        ),
+        // `serve` takes the port of the bind address from MCP_SSH_PORT.
+        (
+            &format!("{login}MCP_SSH_BIND=127.0.0.2:7\nMCP_SSH_PORT=8\n"),
+            None,
+            "http://127.0.0.2:8",
+        ),
+    ] {
+        let (_, argv, _) = mint(dotenv, env.as_slice());
+        assert_target(&argv, base);
+    }
+}
+
+#[test]
+fn mcp_token_names_its_client_and_keeps_secrets_off_the_command_line() {
+    let (_, argv, stdin) = mint(OTHER_ENV, &[]);
+    let register = argv.lines().next().unwrap();
+    assert!(
+        register.contains(r#""client_name":"mcp-token""#),
+        "{register}"
+    );
+    assert!(!argv.contains("file-pass"), "password on argv: {argv}");
+    // The code alone buys nothing; with its PKCE verifier it is a token.
+    assert!(argv.contains("code=fixture-code"), "{argv}");
+    assert!(!argv.contains("code_verifier="), "verifier on argv: {argv}");
+    let verifier = stdin
+        .trim()
+        .strip_prefix("file-pass")
+        .expect("password first");
+    assert!(verifier.len() >= 43, "no verifier on stdin: {stdin:?}");
+}
+
+#[test]
+fn dev_prefers_the_environment_to_dotenv() {
+    let sandbox = Sandbox::new();
+    fs::write(
+        sandbox.repo.join(".env"),
+        "MCP_SSH_USER=file-user\nMCP_SSH_PASS=file-pass\nRUST_LOG=info\nSENTRY_DSN=file-dsn\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.stub_dir.join("cargo"),
+        "#!/bin/sh\necho \"$*|$MCP_SSH_USER|$MCP_SSH_PASS|$RUST_LOG|$SENTRY_DSN\"\n",
+    )
+    .unwrap();
+    let output = sandbox.run_path(
+        "bin/dev",
+        &[
+            ("MCP_SSH_PASS", "given-pass"),
+            ("RUST_LOG", "debug"),
+            ("SENTRY_DSN", ""),
+        ],
+    );
+    assert_status(&output, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "run -- serve|file-user|given-pass|debug|\n"
+    );
+}
+
+fn repo_file(path: &str) -> String {
+    fs::read_to_string(Path::new(REPO_ROOT).join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// The versions that may follow the current one: patch, minor, major.
+fn successors() -> [String; 3] {
+    let parts: Vec<u64> = CURRENT.split('.').map(|n| n.parse().unwrap()).collect();
+    let [major, minor, patch] = parts[..] else {
+        panic!("not X.Y.Z: {CURRENT}")
+    };
+    [
+        format!("{major}.{minor}.{}", patch + 1),
+        format!("{major}.{}.0", minor + 1),
+        format!("{}.0.0", major + 1),
+    ]
+}
+
+/// A committed checkout to release from: this repository's own Cargo and changelog files, so the
+/// script is tested on what it will edit, with `notes` as the unreleased page.
+fn release_sandbox(notes: &str) -> Sandbox {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.repo.join("docs/changelog")).unwrap();
+    for file in ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"] {
+        fs::write(sandbox.repo.join(file), repo_file(file)).unwrap();
+    }
+    fs::write(sandbox.repo.join("docs/changelog/unreleased.md"), notes).unwrap();
+    git(&sandbox.repo, &["init", "-q"]);
+    git(&sandbox.repo, &["add", "-A"]);
+    git(&sandbox.repo, &["commit", "-qm", "fixture"]);
+    sandbox
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.com",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn release(sandbox: &Sandbox, args: &[&str]) -> Output {
+    sandbox.run_args("bin/release", args, &[])
+}
+
+/// The lines `after` has in place of `before`'s, where nothing else may differ.
+fn replaced_lines<'a>(before: &'a str, after: &'a str) -> Vec<(&'a str, &'a str)> {
+    assert_eq!(before.lines().count(), after.lines().count());
+    before
+        .lines()
+        .zip(after.lines())
+        .filter(|(a, b)| a != b)
+        .collect()
+}
+
+const NOTES: &str = "# Unreleased\n\nA summary, told in\ntwo lines. And more of it.\n\n- **A change.** Told in\n  two lines.\n";
+
+#[test]
+fn release_prepares_each_valid_next_version_and_commits_nothing() {
+    let date_format = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
+    for next in successors() {
+        let sandbox = release_sandbox(NOTES);
+        let output = release(&sandbox, &[&next]);
+        assert_status(&output, 0);
+        let read = |path: &str| fs::read_to_string(sandbox.repo.join(path)).unwrap();
+
+        let bumped = [(
+            format!("version = \"{CURRENT}\""),
+            format!("version = \"{next}\""),
+        )];
+        let bumped: Vec<_> = bumped
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        for file in ["Cargo.toml", "Cargo.lock"] {
+            assert_eq!(
+                replaced_lines(&repo_file(file), &read(file)),
+                bumped,
+                "{file}"
+            );
+        }
+        assert!(
+            read("Cargo.lock").contains(&format!("name = \"mcp-ssh\"\nversion = \"{next}\"")),
+            "Cargo.lock bumped another package"
+        );
+
+        let page = read(&format!("docs/changelog/{next}.md"));
+        let (heading, notes) = page.split_once('\n').unwrap();
+        let date = heading
+            .strip_prefix(&format!("# {next} — "))
+            .unwrap_or_else(|| panic!("heading: {heading}"));
+        assert!(date_format.is_match(date), "date: {date}");
+        assert_eq!(notes, NOTES.strip_prefix("# Unreleased\n").unwrap());
+
+        // The index gains the release's whole line, and the unreleased diff starts at it.
+        let compare = "https://github.com/developerz-ai/mcp-ssh/compare";
+        let line = format!(
+            "- [{next}](docs/changelog/{next}.md) ({date}): A summary, told in two lines. \
+             [Diff]({compare}/v{CURRENT}...v{next})"
+        );
+        let expected = repo_file("CHANGELOG.md").replace(
+            &format!("[Diff]({compare}/v{CURRENT}...HEAD)\n"),
+            &format!("[Diff]({compare}/v{next}...HEAD)\n{line}\n"),
+        );
+        assert_eq!(read("CHANGELOG.md"), expected);
+        assert!(
+            expected.contains(&line),
+            "CHANGELOG.md has no unreleased line"
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&line));
+
+        assert_eq!(git(&sandbox.repo, &["rev-list", "--count", "HEAD"]), "1\n");
+        assert_eq!(git(&sandbox.repo, &["tag", "--list"]), "");
+        assert_eq!(git(&sandbox.repo, &["diff", "--cached", "--name-only"]), "");
+    }
+}
+
+/// The sentence is read out of one Markdown file and into a line of another.
+#[test]
+fn release_indexes_the_first_sentence_of_the_summary() {
+    let [_, next, _] = successors();
+    for (summary, sentence) in [
+        ("Only one.", "Only one."),
+        ("No full stop", "No full stop"),
+        ("Is it? Yes.", "Is it?"),
+        // A sentence may start with a lower-case name.
+        ("Faster polls. mcp-ssh waits.", "Faster polls."),
+        (
+            "Moves to 3.9, e.g. for `a. b`\nand more. Next.",
+            "Moves to 3.9, e.g. for `a. b` and more.",
+        ),
+        ("**Bold (and done).** Next.", "**Bold (and done).**"),
+        (
+            r"A | pipe, a \n and $HOME & 'quotes'. Next.",
+            r"A | pipe, a \n and $HOME & 'quotes'.",
+        ),
+        // Links in the page resolve from docs/changelog/, in the index from the root.
+        (
+            "See [a. b](../deploy.md#x), [old](1.0.0.md),\n[here](#upgrading), [web](https://e.com/a.b). Next.",
+            "See [a. b](docs/deploy.md#x), [old](docs/changelog/1.0.0.md), \
+             [here](docs/changelog/NEXT.md#upgrading), [web](https://e.com/a.b).",
+        ),
+    ] {
+        let sandbox = release_sandbox(&format!("# Unreleased\n\n{summary}\n\n- A change.\n"));
+        assert_status(&release(&sandbox, &[&next]), 0);
+        let index = fs::read_to_string(sandbox.repo.join("CHANGELOG.md")).unwrap();
+        let line = index
+            .lines()
+            .find(|line| line.starts_with(&format!("- [{next}]")))
+            .unwrap_or_else(|| panic!("no line for {next}"));
+        let (_, rest) = line.split_once("): ").unwrap();
+        let (found, _) = rest.rsplit_once(" [Diff](").unwrap();
+        assert_eq!(found, sentence.replace("NEXT", &next), "{summary:?}");
+    }
+}
+
+#[test]
+fn release_refuses_and_changes_nothing() {
+    let [patch, minor, major] = successors();
+    let refuses = |sandbox: &Sandbox, args: &[&str], why: &str| {
+        let before = git(&sandbox.repo, &["status", "--porcelain"]);
+        let output = release(sandbox, args);
+        assert_status(&output, 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(why), "{args:?} must say {why:?}: {stderr}");
+        assert_eq!(git(&sandbox.repo, &["status", "--porcelain"]), before);
+    };
+
+    let sandbox = release_sandbox(NOTES);
+    refuses(&sandbox, &[], "usage");
+    refuses(&sandbox, &[&patch, &minor], "usage");
+    let skipping = format!("{}1", minor.strip_suffix('0').unwrap());
+    for bad in [
+        CURRENT,
+        "0.0.1",
+        "banana",
+        &skipping,
+        &format!("v{major}"),
+        &format!("{major}-rc1"),
+    ] {
+        refuses(&sandbox, &[bad], "does not follow");
+    }
+
+    git(&sandbox.repo, &["tag", &format!("v{patch}")]);
+    refuses(&sandbox, &[&patch], "exists already");
+    fs::write(sandbox.repo.join("stray"), "").unwrap();
+    refuses(&sandbox, &[&minor], "not clean");
+
+    refuses(
+        &release_sandbox("# 1.0.0\n\nA summary.\n"),
+        &[&minor],
+        "does not open with",
+    );
+    for opening in [
+        "- A change.",
+        "1. A change.",
+        "### Fixed",
+        "> Quoted.",
+        "| a | b |",
+        "```sh",
+    ] {
+        let sandbox = release_sandbox(&format!("# Unreleased\n\n{opening}\n\nToo late.\n"));
+        refuses(&sandbox, &[&minor], "has no summary");
+    }
+    refuses(
+        &release_sandbox("# Unreleased\n\n"),
+        &[&minor],
+        "has no summary",
+    );
+
+    let written = release_sandbox(NOTES);
+    fs::write(
+        written.repo.join(format!("docs/changelog/{minor}.md")),
+        "# mine\n",
+    )
+    .unwrap();
+    git(&written.repo, &["add", "-A"]);
+    git(&written.repo, &["commit", "-qm", "a page written by hand"]);
+    refuses(&written, &[&minor], "exists already");
+
+    let adrift = release_sandbox(NOTES);
+    let changelog = repo_file("CHANGELOG.md").replace("...HEAD", "...main");
+    fs::write(adrift.repo.join("CHANGELOG.md"), changelog).unwrap();
+    git(&adrift.repo, &["commit", "-qam", "no diff link to move"]);
+    refuses(&adrift, &[&minor], "CHANGELOG.md has no diff since");
+}
+
+/// The page a release leaves behind asks for the next summary, and is not one itself.
+#[test]
+fn release_leaves_a_page_that_the_next_release_refuses_until_it_is_summed_up() {
+    let [_, next, _] = successors();
+    let sandbox = release_sandbox(NOTES);
+    assert_status(&release(&sandbox, &[&next]), 0);
+    let fresh = fs::read_to_string(sandbox.repo.join("docs/changelog/unreleased.md")).unwrap();
+    assert!(fresh.starts_with("# Unreleased\n\n<!-- "), "{fresh}");
+
+    let page = |text: &str| release(&release_sandbox(text), &[&next]);
+    for unsummed in [fresh.clone(), format!("{fresh}\n- A change.\n")] {
+        let output = page(&unsummed);
+        assert_status(&output, 1);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("has no summary"));
+    }
+    let hint = fresh.lines().nth(2).unwrap();
+    assert_status(&page(&fresh.replace(hint, "The summary.")), 0);
+}
+
+#[test]
+fn release_notes_read_right_on_a_release_page() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.repo.join("docs/changelog")).unwrap();
+    let page = "# 9.8.7 — 2030-01-02\n\nA summary that\nwraps.\n\n## Fixed\n\n\
+        - One `a\n  b` (#1,\n  #2), see [deploy](../deploy.md#tls),\n  [plan](../../plans/x.md) and\n\
+        \x20 [other](9.8.6.md).\n  - Nested.\n- [Web](https://example.com/a), [here](#fixed).\n\
+        1. First.\n\n```sh\nkeep [this](as.is)\n  indented\n```\n\n| a | b |\n|---|---|\n| c | d |\n";
+    fs::write(sandbox.repo.join("docs/changelog/9.8.7.md"), page).unwrap();
+    let output = sandbox.run_args("bin/release-notes", &["9.8.7"], &[]);
+    assert_status(&output, 0);
+    let blob = "https://github.com/developerz-ai/mcp-ssh/blob/v9.8.7";
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "# 9.8.7 — 2030-01-02\n\nA summary that wraps.\n\n## Fixed\n\n\
+             - One `a b` (#1, #2), see [deploy]({blob}/docs/deploy.md#tls), \
+             [plan]({blob}/plans/x.md) and [other]({blob}/docs/changelog/9.8.6.md).\n  - Nested.\n\
+             - [Web](https://example.com/a), [here](#fixed).\n1. First.\n\n\
+             ```sh\nkeep [this](as.is)\n  indented\n```\n\n| a | b |\n|---|---|\n| c | d |\n"
+        )
+    );
+}
+
+/// The release workflow stops a tag whose page is missing; this stops the pull request before it.
+#[test]
+fn the_current_version_has_release_notes_and_a_missing_page_is_refused() {
+    let notes = |version: &str| {
+        Command::new("bin/release-notes")
+            .arg(version)
+            .current_dir(REPO_ROOT)
+            .output()
+            .expect("run bin/release-notes")
+    };
+    let current = notes(CURRENT);
+    assert_status(&current, 0);
+    assert!(
+        String::from_utf8_lossy(&current.stdout).starts_with(&format!("# {CURRENT} — ")),
+        "docs/changelog/{CURRENT}.md has no dated heading"
+    );
+    let missing = notes("0.0.0");
+    assert_status(&missing, 1);
+    assert!(missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("docs/changelog/0.0.0.md is missing")
     );
 }

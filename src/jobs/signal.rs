@@ -69,6 +69,19 @@ pub(super) fn probe(pgid: ProcessGroupId) -> Probe {
     signal_group(pgid, 0)
 }
 
+/// [`probe`] for the group of a *finished* job. Its leader has been reaped, and the
+/// kernel gives a number out again only once no process or group uses it. So a
+/// process with this very pid means the number was reused: the job's group is gone.
+/// (A reused group whose own leader has exited too can't be told from leftovers.
+/// Dropping the number as soon as the group is seen gone is what covers that.)
+pub(super) fn probe_leftovers(pgid: ProcessGroupId) -> Probe {
+    match send(pgid.get(), 0) {
+        Probe::Gone => probe(pgid),
+        Probe::Alive => Probe::Gone,
+        unknown => unknown,
+    }
+}
+
 /// The kernel's id for this boot. A pgid persisted under another boot names
 /// nothing that still exists — the number may since have been handed to an
 /// unrelated group — so such a row is treated as gone without being probed.
@@ -100,8 +113,8 @@ pub(super) fn persisted_group(pgid: Option<i64>, boot: Option<&str>) -> Option<P
     }
 }
 
-/// Liveness of a persisted row's group, for the reconcile and the reaper: a row
-/// with nothing signalable ([`persisted_group`] is `None`) reads as gone.
+/// Liveness of a persisted `running` row's group, for the reconcile: a row with
+/// nothing signalable ([`persisted_group`] is `None`) reads as gone.
 pub(super) fn probe_persisted(pgid: Option<i64>, boot: Option<&str>) -> Probe {
     match persisted_group(pgid, boot) {
         Some(pgid) => probe(pgid),

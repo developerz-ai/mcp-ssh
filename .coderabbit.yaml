@@ -71,15 +71,15 @@ reviews:
         - Newtype over bare primitives with meaning (JobId, not String).
           Make illegal states unrepresentable.
         - tracing spans (request_id, tool), never println!.
-        - Files <=300 LOC, one responsibility. clippy -D warnings + rustfmt
+        - Files <=300 non-test LOC, one responsibility. clippy -D warnings + rustfmt
           clean is the floor.
 
     # Auth + OAuth — security review required
     - path: "src/auth.rs"
       instructions: |
-        SECURITY REVIEW. Bearer-only guard on /mcp; Basic auth is only
-        permitted inside /authorize (the OAuth login page). Never log/return
-        the password or token. Flag any path that bypasses or weakens auth.
+        SECURITY REVIEW. Bearer-only guard on /mcp; no HTTP Basic anywhere:
+        the password is accepted only by the /authorize consent form. Never
+        log/return the password or token. Flag any path that bypasses or weakens auth.
     - path: "src/oauth/**"
       instructions: |
         SECURITY REVIEW. OAuth 2.1: discovery, dynamic registration, PKCE on
@@ -89,8 +89,8 @@ reviews:
     - path: "src/config.rs"
       instructions: |
         Validated at boot — missing auth creds fail at startup, never at
-        request time. MCP_SSH_ALLOWED_HOSTS must be required. Secrets never
-        logged.
+        request time. A non-loopback bind without MCP_SSH_ALLOWED_HOSTS must
+        refuse to start. Secrets never logged.
 
     # Tools — constant 3-tool surface
     - path: "src/tools/**"
@@ -105,7 +105,8 @@ reviews:
         Output streams to a per-job log file; poll paginates (cursor/limit)
         so chatty commands never flood agent context. Jobs spawn in their own
         process group so kills reach descendants. Kill escalates TERM->KILL.
-        Reaper drops jobs >24h, killing any still-Running group first.
+        The reaper never kills: it drops finished jobs 24h after they finish
+        and never ages out a running one.
 
     # Tests — colocated in src/**/*.rs via #[cfg(test)] mod blocks
     - path: "src/**/*.rs"

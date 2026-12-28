@@ -44,10 +44,12 @@ pub fn page(status: StatusCode, nonce: &str, destination: &str, error: Option<&s
     let error = error
         .map(|e| format!("<p class=\"error\">{}</p>", escape(e)))
         .unwrap_or_default();
+    // The destination goes in last: anyone can register one, and a marker inside it
+    // must not be filled in.
     let html = PAGE
-        .replace("{{CLIENT}}", &escape(destination))
         .replace("{{ERROR}}", &error)
-        .replace("{{CSRF}}", &escape(nonce));
+        .replace("{{CSRF}}", &escape(nonce))
+        .replace("{{CLIENT}}", &escape(destination));
     (status, page_headers(), html).into_response()
 }
 
@@ -120,5 +122,14 @@ mod tests {
         let html = body(resp).await;
         assert!(!html.contains("<script>") && !html.contains("<b>") && !html.contains("<x>"));
         assert!(html.contains("name=\"csrf_token\" value=\"nonce&quot;&gt;&lt;x&gt;\""));
+    }
+
+    /// The operator decides by the destination shown, so it is exactly the one the
+    /// code goes to — even when it spells one of the template's own markers.
+    #[tokio::test]
+    async fn a_destination_naming_a_template_marker_is_shown_as_it_is() {
+        let destination = "https://app.example/cb?a={{ERROR}}&b={{CSRF}}";
+        let html = body(page(StatusCode::OK, "nonce", destination, None)).await;
+        assert!(html.contains(&escape(destination)), "{html}");
     }
 }

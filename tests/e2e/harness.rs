@@ -33,8 +33,13 @@ impl Server {
 
     /// Boot on an existing state dir (restart scenarios).
     pub async fn start_in(dir: tempfile::TempDir) -> Self {
+        Self::start_with(dir, &[]).await
+    }
+
+    /// [`Server::start_in`] with more environment than the default test env.
+    pub async fn start_with(dir: tempfile::TempDir, extra_env: &[(&str, &str)]) -> Self {
         let port = free_port();
-        let child = command(dir.path(), port, &[])
+        let child = command(dir.path(), port, extra_env)
             .spawn()
             .expect("spawn mcp-ssh");
         let server = Self {

@@ -14,6 +14,7 @@ use super::log::{DEFAULT_PAGE, TailBudget, read_tail};
 use super::supervise::{Supervised, supervise};
 use super::{
     Job, JobError, JobId, JobMeta, JobState, JobStore, ProcessGroupId, RunResult, Shell, id,
+    scrub_env,
 };
 
 /// Single-quote a path for safe interpolation into a shell command. The job log
@@ -92,6 +93,7 @@ impl JobStore {
         // Own process group (child becomes leader, so pgid == pid). Lets `kill`
         // signal the whole tree the command spawns, not just `sh` itself.
         command.process_group(0);
+        scrub_env(&mut command);
 
         let child = match command.spawn() {
             Ok(child) => child,
@@ -105,9 +107,10 @@ impl JobStore {
         let state = Arc::new(Mutex::new(JobState::Running));
         let job = Arc::new(Job {
             log_path: log_path.clone(),
-            pgid: child.id().and_then(ProcessGroupId::new),
+            pgid: Mutex::new(child.id().and_then(ProcessGroupId::new)),
             interactive,
             state: state.clone(),
+            done: done_rx,
             kill_reason: Mutex::new(None),
         });
 
@@ -150,8 +153,7 @@ impl JobStore {
         let window = timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(self.inline_timeout);
-        let mut done = done_rx;
-        let _ = tokio::time::timeout(window, done.wait_for(|&exited| exited)).await;
+        self.wait(&id, window).await;
 
         let current = state.lock().await.clone();
         match current {

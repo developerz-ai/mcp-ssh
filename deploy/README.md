@@ -4,7 +4,7 @@ Full guide: [`docs/deploy.md`](../docs/deploy.md). This directory holds the file
 
 | File | What |
 |---|---|
-| `install.sh` | one-shot installer (`curl … \| sudo bash`): verifies the release `.deb` against `SHA256SUMS`, installs, writes config, restarts the service |
+| `install.sh` | one-shot installer (`curl … \| sudo bash`): verifies the release `.deb` against `SHA256SUMS`, installs, writes config, restarts the service. `--upgrade [--version X.Y.Z]`: unattended upgrade or rollback, settings kept |
 | `mcp-ssh.service` | systemd unit shipped in the `.deb` |
 | `debian/postinst` | `.deb` maintainer script: creates the `mcp-ssh` user/group and `/etc/mcp-ssh` (0750) |
 | `Caddyfile.example` | Caddy reverse proxy (auto-HTTPS) |

@@ -9,8 +9,9 @@
 #   claude mcp add --transport http mcp-ssh http://localhost:1337/mcp \
 #     --header "Authorization: Bearer $(bin/mcp-token)"
 #
-# Credentials come from .env (MCP_SSH_USER/MCP_SSH_PASS) or the environment.
-# The base URL defaults to the local bind; override with $MCP_SSH_URL.
+# Credentials (MCP_SSH_USER/MCP_SSH_PASS) come from the environment, else from .env.
+# The base URL defaults to the local bind (MCP_SSH_BIND/MCP_SSH_PORT); override
+# with $MCP_SSH_URL. A variable set in the environment wins over .env.
 # The access token lasts 24h and survives server restarts (tokens are stored,
 # hashed, in the server's SQLite). Only the access token is printed — the 30-day
 # refresh token in the response is discarded — so re-run this to get a new one.
@@ -20,16 +21,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if [ -f .env ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . ./.env
-  set +a
-fi
+# Where a set of variables says the server is: MCP_SSH_URL, else the address `serve` binds.
+target() {
+  local bind=${MCP_SSH_BIND:-127.0.0.1:1337}
+  if [ -n "${MCP_SSH_URL:-}" ]; then
+    echo "$MCP_SSH_URL"
+  elif [ -n "${MCP_SSH_BIND:-}${MCP_SSH_PORT:-}" ]; then
+    echo "http://${bind%:*}:${MCP_SSH_PORT:-${bind##*:}}"
+  fi
+}
+
+# Asked before .env is read, so its URL cannot send a login meant for an explicit bind elsewhere.
+BASE=$(target)
+# shellcheck source=/dev/null
+. bin/env.sh
+BASE=${BASE:-$(target)}
+BASE=${BASE:-http://127.0.0.1:1337}
 
 : "${MCP_SSH_USER:?set MCP_SSH_USER (or put it in .env)}"
 : "${MCP_SSH_PASS:?set MCP_SSH_PASS (or put it in .env)}"
-BASE="${MCP_SSH_URL:-http://${MCP_SSH_BIND:-127.0.0.1:1337}}"
 REDIRECT="http://localhost/cb"
 
 for bin in curl openssl sed grep; do
@@ -42,10 +52,10 @@ challenge=$(printf '%s' "$verifier" | openssl dgst -binary -sha256 | openssl bas
 
 # /register — Dynamic Client Registration (RFC 7591). /authorize binds the auth
 # code's destination to the redirect URIs a client registered, so mint a client_id
-# for $REDIRECT before starting the flow.
+# for $REDIRECT before starting the flow. `mcp-ssh sessions` shows the name.
 client_id=$(curl -fsS -X POST "$BASE/register" \
   -H 'Content-Type: application/json' \
-  -d "{\"redirect_uris\":[\"$REDIRECT\"]}" \
+  -d "{\"client_name\":\"mcp-token\",\"redirect_uris\":[\"$REDIRECT\"]}" \
   | sed -n 's/.*"client_id":"\([^"]*\)".*/\1/p')
 [ -n "$client_id" ] || { echo "mcp-token: client registration failed (server down?)" >&2; exit 1; }
 
@@ -77,11 +87,12 @@ if [ "$status" != 302 ] || [ -z "$code" ]; then
   exit 1
 fi
 
-# /token — exchange the code + PKCE verifier for an access token.
-token=$(curl -fsS -X POST "$BASE/token" \
+# /token — exchange the code + PKCE verifier for an access token. The verifier goes in
+# on stdin: whoever reads it next to the code can redeem the token first.
+token=$(printf '%s' "$verifier" | curl -fsS -X POST "$BASE/token" \
   --data-urlencode "grant_type=authorization_code" \
   --data-urlencode "code=$code" \
-  --data-urlencode "code_verifier=$verifier" \
+  --data-urlencode "code_verifier@-" \
   --data-urlencode "redirect_uri=$REDIRECT" \
   --data-urlencode "client_id=$client_id" \
   | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')

@@ -7,6 +7,8 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::config::Password;
+use crate::db::Db;
+use crate::oauth::redirect::MAX_REDIRECT_URI_LEN;
 use crate::oauth::store;
 use crate::oauth::{Store, router};
 
@@ -16,12 +18,16 @@ const CB: &str = "http://localhost/cb";
 const PASS: &str = "hunter2-pass";
 
 fn app() -> Router {
+    app_on(Db::memory())
+}
+
+fn app_on(db: Db) -> Router {
     router(AuthState {
         creds: auth::Credentials {
             user: "admin".into(),
             pass: Password::new(PASS),
         },
-        store: Arc::new(Store::new(crate::db::Db::memory())),
+        store: Arc::new(Store::new(db)),
         public_url: None,
         revalidate_every: crate::auth::STREAM_REVALIDATE,
     })
@@ -240,6 +246,47 @@ async fn wrong_credentials_re_render_the_form_with_a_fresh_token() {
     assert_eq!(login(&app, &retry, PASS).await.status, StatusCode::FOUND);
 }
 
+/// `/register` is open, and a full table drops its oldest unused client — perhaps
+/// the one whose login page is open. It gets no code: nothing ties a code to a client
+/// that isn't there, so revoking could not reach it either.
+#[tokio::test]
+async fn approving_a_client_that_is_no_longer_registered_issues_no_code() {
+    let db = Db::memory();
+    let app = app_on(db.clone());
+    let (client_id, csrf) = consent(&app).await;
+    for _ in 0..1000 {
+        register_client(&app, CB).await;
+    }
+    let gone = get(&app, &authorize_url(&client_id, CB, "")).await;
+    assert_eq!(gone.status, StatusCode::BAD_REQUEST, "evicted");
+
+    let refused = login(&app, &csrf, PASS).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(refused.headers.get(header::LOCATION).is_none());
+    assert!(
+        refused.body.contains("no longer registered") && refused.body.contains("add this server"),
+        "says what happened and what to do: {}",
+        refused.body
+    );
+    assert_no_secret(&refused, &[PASS, &client_id]);
+}
+
+/// Anyone can open login pages. However many are waiting, one more still opens — and
+/// works.
+#[tokio::test]
+async fn abandoned_login_pages_do_not_keep_a_new_login_out() {
+    let app = app();
+    let client_id = register_client(&app, CB).await;
+    let url = authorize_url(&client_id, CB, "");
+    for _ in 0..1024 {
+        assert_eq!(get(&app, &url).await.status, StatusCode::OK);
+    }
+    let page = get(&app, &url).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let approved = login(&app, &page.csrf(), PASS).await;
+    assert_eq!(approved.status, StatusCode::FOUND, "{}", approved.body);
+}
+
 #[tokio::test]
 async fn authorize_get_with_basic_credentials_still_issues_nothing() {
     use base64::Engine;
@@ -275,7 +322,9 @@ async fn authorize_rejects_bad_requests_before_rendering() {
         assert_eq!(reply.json()["error"], "invalid_request");
     }
 
-    // A bound URI with a bad PKCE challenge or response type: an error redirect.
+    // A registered URI with a bad PKCE challenge or response type is refused inline
+    // too: `/register` is open, so redirecting before anyone logged in would let a
+    // link to this host land on any site.
     for (url, error) in [
         (
             format!(
@@ -293,18 +342,67 @@ async fn authorize_rejects_bad_requests_before_rendering() {
             "invalid_request",
         ),
         (
-            authorize_url(&client_id, CB, "").replace("response_type=code", "response_type=token"),
+            authorize_url(&other, "https://attacker.example/cb", "")
+                .replace("response_type=code", "response_type=token"),
             "unsupported_response_type",
         ),
     ] {
         let reply = get(&app, &url).await;
-        assert_eq!(reply.status, StatusCode::FOUND, "{url}");
-        assert!(
-            reply.location().contains(&format!("error={error}")),
-            "{url}"
-        );
-        assert!(!reply.location().contains("code="));
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{url}");
+        assert!(reply.headers.get(header::LOCATION).is_none(), "{url}");
+        assert_eq!(reply.json()["error"], error, "{url}");
     }
+}
+
+/// A native app registers once and logs in from whatever port it gets that day
+/// (RFC 8252 §7.3). The code goes to that port, and is redeemed only by naming it.
+#[tokio::test]
+async fn a_native_client_logs_in_from_a_port_it_did_not_register() {
+    let registered = "http://127.0.0.1:1111/cb";
+    let listening = "http://127.0.0.1:52222/cb";
+    let app = app();
+    let client_id = register_client(&app, registered).await;
+
+    for (named_at_token, status) in [
+        (registered, StatusCode::BAD_REQUEST),
+        (listening, StatusCode::OK),
+    ] {
+        let form = get(&app, &authorize_url(&client_id, listening, "")).await;
+        assert_eq!(form.status, StatusCode::OK, "{}", form.body);
+        assert!(
+            form.body.contains(listening),
+            "the real destination is shown"
+        );
+        let approved = login(&app, &form.csrf(), PASS).await;
+        assert!(
+            approved
+                .location()
+                .starts_with(&format!("{listening}?code=")),
+            "{}",
+            approved.location()
+        );
+        let code = code_of(approved.location());
+        let tokens = post_form(
+            &app,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("code_verifier", VERIFIER),
+                ("redirect_uri", named_at_token),
+                ("client_id", &client_id),
+            ],
+        )
+        .await;
+        assert_eq!(tokens.status, status, "{named_at_token}: {}", tokens.body);
+    }
+
+    let elsewhere = get(
+        &app,
+        &authorize_url(&client_id, "http://localhost:52222/cb", ""),
+    )
+    .await;
+    assert_eq!(elsewhere.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -342,17 +440,8 @@ async fn token_rejects_mismatches_and_unknown_grants() {
 
 #[tokio::test]
 async fn a_store_outage_is_a_503_not_an_invalid_grant() {
-    let db = crate::db::Db::memory();
-    let state = AuthState {
-        creds: auth::Credentials {
-            user: "admin".into(),
-            pass: Password::new(PASS),
-        },
-        store: Arc::new(Store::new(db.clone())),
-        public_url: None,
-        revalidate_every: crate::auth::STREAM_REVALIDATE,
-    };
-    let app = router(state);
+    let db = Db::memory();
+    let app = app_on(db.clone());
     db.call(|c| c.execute_batch("DROP TABLE refresh_tokens"))
         .await
         .unwrap();
@@ -409,37 +498,6 @@ async fn an_oversized_body_is_refused() {
 
 /// Comfortably past the 64 KiB OAuth body limit.
 const OAUTH_LIMIT_PROBE: usize = 70 * 1024;
-
-#[test]
-fn redirect_rule_accepts_https_and_loopback_only() {
-    for ok in [
-        "https://example.com/cb",
-        "https://example.com?next=/x",
-        "https://example.com/cb?u=a@b",
-        "http://localhost/cb",
-        "http://localhost:8080/cb",
-        "http://127.0.0.1/cb",
-        "http://[::1]:9000/cb",
-    ] {
-        assert!(is_allowed_redirect(ok), "{ok}");
-    }
-    for bad in [
-        "http://evil.com/cb",
-        "http://localhost.evil.com/cb",
-        "http://localhost@evil.com/cb",
-        "http://localhost:1@evil.example/cb",
-        "http://127.0.0.1:80@evil.com/",
-        "https://x/cb#f",
-        "http://localhost\\@evil.com/cb",
-        "ftp://localhost/cb",
-        "not a url",
-        "https://",
-        "https://?evil",
-        "https:// /cb",
-    ] {
-        assert!(!is_allowed_redirect(bad), "{bad}");
-    }
-}
 
 #[test]
 fn consent_form_debug_hides_the_password() {

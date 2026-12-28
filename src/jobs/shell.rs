@@ -1,4 +1,27 @@
-//! How a user command is launched — see `Shell` below.
+//! How a user command is launched: the [`Shell`] it runs in, and the environment
+//! it doesn't inherit ([`scrub_env`]).
+
+/// What the server's own environment holds that no child may see: the operator's
+/// credentials and the error-tracking key, then what systemd hands the service to
+/// report its own readiness and watchdog with (a child that found it could speak
+/// for the server).
+const SERVER_ONLY: [&str; 6] = [
+    "MCP_SSH_USER",
+    "MCP_SSH_PASS",
+    "SENTRY_DSN",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_USEC",
+    "WATCHDOG_PID",
+];
+
+/// Keep the server's own secrets out of a child's environment. Every process
+/// started for an agent goes through this. Named variables only, so the rest is
+/// inherited as is: `mcp-ssh jobs` run from a job still needs `MCP_SSH_DB`.
+pub fn scrub_env(cmd: &mut tokio::process::Command) {
+    for name in SERVER_ONLY {
+        cmd.env_remove(name);
+    }
+}
 
 /// How a user command is launched. The default is a bare `sh -c`; a `bash` call
 /// that opts into `interactive` instead gets an interactive bash that sources

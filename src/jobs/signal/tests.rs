@@ -55,6 +55,20 @@ fn spawn_group(script: &str) -> (ProcessGroupId, tokio::task::JoinHandle<()>) {
     (pgid, waiter)
 }
 
+/// What a finished job leaves behind (`server &`): its leader has exited and been
+/// reaped, one process is still in the group.
+async fn spawn_leftovers() -> ProcessGroupId {
+    let (pgid, leader) = spawn_group("sleep 300 &");
+    leader.await.unwrap();
+    pgid
+}
+
+async fn pgid_of(db: &Db, id: &'static str) -> Option<i64> {
+    db.call(move |conn| conn.query_row("SELECT pgid FROM jobs WHERE id = ?1", [id], |r| r.get(0)))
+        .await
+        .unwrap()
+}
+
 /// errno → `Probe`: an error is never "gone". Signal 0 delivers nothing.
 #[test]
 fn errno_maps_onto_probe_without_reading_failure_as_gone() {
@@ -153,6 +167,7 @@ async fn a_gone_group_is_recorded_failed_with_the_caller_s_reason() {
         .unwrap();
     assert_eq!(row.0, "failed");
     assert_eq!(row.1.as_deref(), Some("killed via mcp-ssh kill"));
+    assert_eq!(pgid_of(&db, "gone").await, None);
 }
 
 #[tokio::test]
@@ -207,7 +222,7 @@ async fn escalate_reaches_a_term_ignoring_descendant() {
 /// leftovers rather than answering "not running".
 #[tokio::test]
 async fn a_finished_row_with_live_leftovers_kills_them() {
-    let (pgid, waiter) = spawn_group("sleep 300");
+    let pgid = spawn_leftovers().await;
     let (repo, db) = repo();
     plant(&db, "left", "exited", Some(i64::from(pgid.get()))).await;
     assert!(matches!(
@@ -220,6 +235,27 @@ async fn a_finished_row_with_live_leftovers_kills_them() {
         Some("exited"),
         "the job's own exit stays its final state"
     );
+    // Seen gone: the number is not there to signal a second time.
+    assert_eq!(pgid_of(&db, "left").await, None);
+    assert!(
+        matches!(kill(&repo, "left").await, KillOutcome::NotRunning { status } if status == "exited")
+    );
+}
+
+/// The kernel hands a finished job's number out again only once its group is empty.
+/// So a process with that very pid is somebody else: never signalled, and the row
+/// stops naming it. The "somebody else" here is this test's own child.
+#[tokio::test]
+async fn a_finished_row_whose_number_was_reused_is_not_signalled() {
+    let (stranger, waiter) = spawn_group("sleep 300");
+    let (repo, db) = repo();
+    plant(&db, "old", "exited", Some(i64::from(stranger.get()))).await;
+    assert!(
+        matches!(kill(&repo, "old").await, KillOutcome::NotRunning { status } if status == "exited")
+    );
+    assert!(matches!(probe(stranger), Probe::Alive), "not signalled");
+    assert_eq!(pgid_of(&db, "old").await, None);
+    let _ = escalate(stranger, Kill::Immediate).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), waiter).await;
 }
 

@@ -9,7 +9,7 @@ use rmcp::{
     },
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Extensions,
-        ServerCapabilities, ServerConfig,
+        Implementation, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -18,41 +18,53 @@ use rmcp::{
 use tracing::Instrument;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::jobs::{JobId, JobMeta, JobStore};
 use crate::oauth::Store;
 
 mod args;
 mod caller;
+mod file_action;
 mod files;
 mod job_render;
 mod reject;
 mod render;
 
-use args::{BashArgs, FileAction, FileArgs, JobAction, JobArgs};
+use args::{BashArgs, FileArgs, JobAction, JobArgs};
 use caller::{caller, label};
-use render::{render_file, render_file_error};
+pub use files::FileGuards;
 
 #[derive(Clone)]
 pub struct Tools {
     jobs: JobStore,
     /// Who else is on the host: the OAuth store's record of recent bearer use.
     agents: Arc<Store>,
+    /// What keeps `file` ops off the live database and out of each other's way.
+    guards: FileGuards,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl Tools {
-    pub fn new(jobs: JobStore, agents: Arc<Store>) -> Self {
+    pub fn new(jobs: JobStore, agents: Arc<Store>, guards: FileGuards) -> Self {
         Self {
             jobs,
             agents,
+            guards,
             tool_router: Self::tool_router(),
         }
     }
 
     #[tool(
-        description = "Run a shell command on the host, locally as the service user. Fast commands return output inline (the newest page); anything past the inline window (default 2s) returns a job id to monitor with `job`. bg=true backgrounds at once. timeout overrides the inline window (at most 600s). cwd must be an existing directory. interactive=true sources ~/.bashrc (aliases, mise/nvm/rbenv); default is the faster bare sh -c. title labels the job id (`<title>-HH-MM-SS`) so you can tell your jobs apart. Output is byte- and line-capped per page so it never floods context; a job whose output passes 256 MiB is killed. Finished jobs are kept 24h after they finish; running jobs are never reaped."
+        description = "Run a shell command on the host as the service user. If it finishes within the inline window (default 2s) the reply is its status and newest page of output; otherwise a job id to follow with `job`. A job is killed once its output passes 256 MiB, and forgotten 24h after it finishes.",
+        annotations(
+            title = "Run a shell command",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn bash(
         &self,
@@ -78,7 +90,7 @@ impl Tools {
                 err("bash requires a non-empty `cmd`")
             } else {
                 let background = bg.unwrap_or(false);
-                let timeout = timeout.map(|t| t.min(args::MAX_BASH_TIMEOUT_SECS));
+                let timeout = timeout.map(|t| t.min(args::MAX_WAIT_SECS));
                 let run = self
                     .jobs
                     .run(
@@ -103,7 +115,15 @@ impl Tools {
     }
 
     #[tool(
-        description = "Manage background jobs created by `bash`. action=poll returns job `id`'s status + output newest-first: call it with no cursor to see the most recent output, then page *back* through history with the cursor the reply names (each page is itself in chronological order). action=list lists jobs newest first, paged by cursor/limit; it opens with which agents (OAuth clients) used this host in the last 15 min, you first, and each job's `by` is `you` or the agent that started it. action=kill kills job `id`'s whole process group (and processes a finished job left running). Jobs are shared between agents on the host: you can poll or kill another agent's job, and the reply says whose it is."
+        description = "Follow, list or kill the jobs `bash` started. poll: status and the newest page of output (lines in chronological order); the reply names the cursor for older output. Pass wait=N to have it wait up to N seconds for the job to finish, instead of polling in a loop. list: newest first, headed by the agents active on this host in the last 15 min; `by` is who started the job. kill: the job's whole process group, or what a finished job left running. Jobs are shared: you can poll or kill another agent's, and the reply says whose it is.",
+        // A second identical kill finds nothing left to do.
+        annotations(
+            title = "Follow and kill jobs",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn job(
         &self,
@@ -126,6 +146,10 @@ impl Tools {
             let result = match args.action {
                 JobAction::Poll => match id {
                     Some(id) => {
+                        if let Some(secs) = args.wait {
+                            let limit = Duration::from_secs(secs.min(args::MAX_WAIT_SECS));
+                            self.jobs.wait(&id, limit).await;
+                        }
                         let polled = self.jobs.poll(&id, args.cursor, args.limit).await;
                         let foreign = self.foreign_owner(&id, caller.as_ref()).await;
                         job_render::poll(&id, polled, foreign.as_deref())
@@ -159,7 +183,14 @@ impl Tools {
     }
 
     #[tool(
-        description = "File operations on the host, run locally as the service user. action: read (`path`, regular files only, paginated by line via cursor/limit), write (replace `path` with `content`, atomically; keeps an existing file's mode and writes through a symlink), append (`content` to `path`), delete (`path`; a symlink is unlinked, never followed; a non-empty directory needs recursive=true), list (`path`; recursive=true for the whole tree), grep (basic-regex `pattern` in `path`; recursive=true under a directory), move (`src` -> `dest`, the full new path; never overwrites)."
+        description = "Read and change files on the host as the service user. read: a regular file, a page of lines at a time. edit: replace the exact text `old` with `new`; prefer it to rewriting a file you only change in places. write: replace the whole file with `content`, atomically. append: add `content` at the end. delete: a file, a symlink (never its target) or a directory. list: `ls -la`, or the whole tree with recursive=true. grep: search `path` for `pattern`. move: `src` to `dest`, never overwriting.",
+        annotations(
+            title = "Read and change files",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn file(
         &self,
@@ -177,67 +208,9 @@ impl Tools {
         );
         async move {
             tracing::info!("dispatch");
-            let recursive = args.recursive.unwrap_or(false);
-            // An empty string is as missing as an absent key (`path=""` used to
-            // surface as a bare errno). `content` is exempt: writing "" is valid.
-            let (path, pattern) = (non_empty(args.path), non_empty(args.pattern));
-            let (src, dest) = (non_empty(args.src), non_empty(args.dest));
-            // A missing argument bails right here: it's this adapter's own
-            // validation, not a file-op failure, so it never becomes a `FileError`.
-            let result = match args.action {
-                FileAction::Read => {
-                    let Some(p) = path else {
-                        return Ok(err("read requires `path`"));
-                    };
-                    files::read(&p, args.cursor.unwrap_or(0), args.limit.unwrap_or(200)).await
-                }
-                FileAction::Write => {
-                    let (Some(p), Some(c)) = (path, args.content) else {
-                        return Ok(err("write requires `path` and `content`"));
-                    };
-                    files::write(&p, &c).await
-                }
-                FileAction::Append => {
-                    let (Some(p), Some(c)) = (path, args.content) else {
-                        return Ok(err("append requires `path` and `content`"));
-                    };
-                    files::append(&p, &c).await
-                }
-                FileAction::Delete => {
-                    let Some(p) = path else {
-                        return Ok(err("delete requires `path`"));
-                    };
-                    files::delete(&p, recursive).await
-                }
-                FileAction::List => {
-                    let Some(p) = path else {
-                        return Ok(err("list requires `path`"));
-                    };
-                    files::list(&p, recursive).await
-                }
-                FileAction::Grep => {
-                    let (Some(pat), Some(p)) = (pattern, path) else {
-                        return Ok(err("grep requires `pattern` and `path`"));
-                    };
-                    files::grep(&pat, &p, recursive).await
-                }
-                FileAction::Move => {
-                    let (Some(s), Some(d)) = (src, dest) else {
-                        return Ok(err("move requires `src` and `dest`"));
-                    };
-                    files::rename(&s, &d).await
-                }
-            };
-            Ok(match result {
-                Ok(outcome) => {
-                    tracing::info!(outcome = "ok", "done");
-                    ok(render_file(outcome))
-                }
-                Err(e) => {
-                    tracing::info!(outcome = "error", "done");
-                    err(render_file_error(&e))
-                }
-            })
+            let result = file_action::run(args, &self.guards).await;
+            log_outcome(&result);
+            Ok(result)
         }
         .instrument(span)
         .await
@@ -247,12 +220,17 @@ impl Tools {
 #[tool_handler]
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Remote shell + file access for one host. Three tools: `bash` runs a command \
-             (auto-backgrounds slow ones, returning a job id); `job` (action=poll/list/kill) \
-             monitors jobs with paginated output and shows which other agents share the host; `file` (action=read/write/append/delete/list/grep/move) \
-             operates locally as the service user.",
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            // rmcp's default is its own name and version.
+            .with_server_info(
+                Implementation::new("mcp-ssh", env!("CARGO_PKG_VERSION"))
+                    .with_title("mcp-ssh: remote shell and files"),
+            )
+            .with_instructions(
+                "Shell and files on one remote host. `bash` runs a command; a slow one becomes a \
+                 background job. `job` polls, lists and kills jobs. `file` reads, edits, writes, \
+                 searches, moves and deletes files. Other agents may be using the same host.",
+            )
     }
 
     /// The router's own dispatch, plus the one thing it can't do: tell the
@@ -284,7 +262,7 @@ fn non_empty(arg: Option<String>) -> Option<String> {
     arg.filter(|s| !s.is_empty())
 }
 
-/// The one outcome event a `bash`/`job` dispatch closes with.
+/// The one outcome event a dispatch closes with.
 fn log_outcome(result: &CallToolResult) {
     let outcome = if result.is_error == Some(true) {
         "error"

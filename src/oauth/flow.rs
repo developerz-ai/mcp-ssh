@@ -15,7 +15,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::store::ConsentRequest;
+use super::redirect::is_allowed_redirect;
+use super::store::{CodeError, ConsentRequest};
 use super::{AuthState, consent, secret};
 use crate::auth;
 
@@ -25,8 +26,6 @@ mod token;
 pub use register::register;
 pub use token::token;
 
-/// The longest redirect URI accepted.
-const MAX_REDIRECT_URI_LEN: usize = 2048;
 /// Flat delay on a failed login: slows a password guesser without per-client
 /// state. Real rate limiting belongs to the reverse proxy.
 const LOGIN_FAILURE_DELAY: Duration = Duration::from_millis(500);
@@ -50,11 +49,11 @@ pub struct AuthorizeParams {
 }
 
 /// `GET /authorize` — validate the request and render the consent form. Never
-/// issues a code.
+/// issues a code and never redirects: `/register` is open, so a registered URI is
+/// not a trusted one, and an error redirect would let anyone's link to this host
+/// land on a site of their choosing before the operator logged in (RFC 9700
+/// §4.11.2). Every refusal is answered inline.
 pub async fn authorize(State(st): State<AuthState>, Query(p): Query<AuthorizeParams>) -> Response {
-    // Open-redirect guard (OAuth 2.1 §4.1.1 / MCP spec MUST): validate the URI
-    // *before* any redirect to it. Reject inline — never bounce the user-agent to
-    // an unvalidated `redirect_uri`.
     if !is_allowed_redirect(&p.redirect_uri) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
@@ -72,17 +71,13 @@ pub async fn authorize(State(st): State<AuthState>, Query(p): Query<AuthorizePar
         Err(_) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
     if p.response_type != "code" {
-        return redirect_error(
-            &p.redirect_uri,
-            "unsupported_response_type",
-            p.state.as_deref(),
-        );
+        return json_error(StatusCode::BAD_REQUEST, "unsupported_response_type");
     }
     // PKCE S256 is mandatory for MCP clients.
     let Some(challenge) = p.code_challenge.filter(|c| {
         p.code_challenge_method.as_deref() == Some("S256") && secret::is_valid_challenge(c)
     }) else {
-        return redirect_error(&p.redirect_uri, "invalid_request", p.state.as_deref());
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
 
     let request = ConsentRequest {
@@ -139,8 +134,22 @@ pub async fn approve(
         .await;
     }
     let (redirect_uri, state) = (request.redirect_uri.clone(), request.state.clone());
-    let Some(code) = st.store.new_code(request).await else {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    let code = match st.store.new_code(request).await {
+        Ok(code) => code,
+        Err(CodeError::Unregistered) => {
+            tracing::warn!(
+                event = "login_refused",
+                "the approved client is no longer registered"
+            );
+            return consent::refused(
+                StatusCode::BAD_REQUEST,
+                "This client is no longer registered here, so it was not logged in. \
+                 In your MCP client, remove and add this server again: that registers it anew.",
+            );
+        }
+        Err(CodeError::Unavailable) => {
+            return json_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+        }
     };
     tracing::info!(event = "login_succeeded", "authorization code issued");
     let mut location = format!(
@@ -169,10 +178,8 @@ async fn render_consent(
     error: Option<&str>,
 ) -> Response {
     let destination = request.redirect_uri.clone();
-    match st.store.begin_consent(request).await {
-        Some(nonce) => consent::page(status, &nonce, &destination, error),
-        None => json_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
-    }
+    let nonce = st.store.begin_consent(request).await;
+    consent::page(status, &nonce, &destination, error)
 }
 
 /// The client address a proxy reported, for the failed-login journal line only:
@@ -190,42 +197,6 @@ fn json_error(status: StatusCode, error: &str) -> Response {
 
 fn query_separator(uri: &str) -> char {
     if uri.contains('?') { '&' } else { '?' }
-}
-
-fn redirect_error(redirect_uri: &str, error: &str, state: Option<&str>) -> Response {
-    let mut location = format!(
-        "{redirect_uri}{}error={error}",
-        query_separator(redirect_uri)
-    );
-    if let Some(s) = state {
-        location.push_str(&format!("&state={}", urlencoding::encode(s)));
-    }
-    (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
-}
-
-/// OAuth 2.1 redirect-URI rule: `https` to any host, or plain `http` only to a
-/// loopback host (`localhost`, `127.0.0.1`, `[::1]`). Parsed as a URI, never
-/// prefix-matched; anything with userinfo, a backslash or a fragment is refused —
-/// those are how a URI says one host to a naive check and another to a browser.
-fn is_allowed_redirect(raw: &str) -> bool {
-    if raw.len() > MAX_REDIRECT_URI_LEN || raw.contains(['#', '\\']) {
-        return false;
-    }
-    let Ok(uri) = raw.parse::<axum::http::Uri>() else {
-        return false;
-    };
-    let Some(authority) = uri.authority() else {
-        return false;
-    };
-    if authority.as_str().contains('@') {
-        return false;
-    }
-    let host = authority.host();
-    match uri.scheme_str() {
-        Some("https") => !host.trim().is_empty(),
-        Some("http") => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

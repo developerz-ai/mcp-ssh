@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Prepare release X.Y.Z in the working tree: the version in Cargo.toml and Cargo.lock, the notes'
+# page, the release's line in CHANGELOG.md. It never commits, tags or pushes.
+#
+#   bin/release 2.3.0
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+fail() { echo "release: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || fail "usage: bin/release X.Y.Z"
+next=$1
+current=$(sed -n '/^version = "/{s/.*"\(.*\)".*/\1/p;q}' Cargo.toml)
+IFS=. read -r major minor patch <<<"$current"
+patched="$major.$minor.$((patch + 1))"
+minored="$major.$((minor + 1)).0"
+majored="$((major + 1)).0.0"
+case "$next" in
+  "$patched" | "$minored" | "$majored") ;;
+  *) fail "'$next' does not follow $current: $patched, $minored or $majored" ;;
+esac
+
+page="docs/changelog/$next.md"
+unreleased=docs/changelog/unreleased.md
+compare=https://github.com/developerz-ai/mcp-ssh/compare
+since="$compare/v$current...HEAD"
+
+changes=$(git status --porcelain)
+[ -z "$changes" ] || fail "the working tree is not clean:"$'\n'"$changes"
+[ -z "$(git tag --list "v$next")" ] || fail "tag v$next exists already"
+[ ! -e "$page" ] || fail "$page exists already"
+[ "$(head -n 1 "$unreleased")" = "# Unreleased" ] || fail "$unreleased does not open with '# Unreleased'"
+grep -qF "($since)" CHANGELOG.md || fail "CHANGELOG.md has no diff since v$current: $since"
+
+# The page's first paragraph. bin/release-notes joins its lines, and makes links absolute.
+summary=$(bin/release-notes unreleased | awk 'NR > 1 && NF && !done { print; done = 1 }')
+# shellcheck disable=SC2016
+not_a_paragraph='^[[:space:]]*([-*+][[:space:]]|[0-9]+[.)][[:space:]]|#+[[:space:]]|[|<>]|```|~~~)'
+if [ -z "$summary" ] || [[ $summary =~ $not_a_paragraph ]]; then
+  fail "$unreleased has no summary: under its heading, write one paragraph on what $next brings" \
+    "(its first sentence becomes the line in CHANGELOG.md), and commit it"
+fi
+# Links read from the repository's root here. The sentence ends at the first full stop that is not
+# inside code or a link; without one it is the whole paragraph.
+# shellcheck disable=SC2016
+sentence=$(PAGE="$page" perl -ne '
+  chomp;
+  s{\]\(\Khttps://github\.com/developerz-ai/mcp-ssh/blob/main/}{}g;
+  s{\]\(\K(?=#)}{$ENV{PAGE}}g;
+  my $end = qr/(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\.\.)[.!?][)"*_]*(?=\s|$)/;
+  print /^((?>`[^`]*`|\[[^]]*\]\([^)]*\)|.)*?$end)/ ? $1 : $_;
+' <<<"$summary")
+
+# Every file is made aside first, so a failure leaves the tree as it was.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+today=$(date -u +%F)
+line="- [$next]($page) ($today): $sentence [Diff]($compare/v$current...v$next)"
+
+awk -v version="$next" '
+  !done && /^version = "/ { $0 = "version = \"" version "\""; done = 1 }
+  1' Cargo.toml >"$work/Cargo.toml"
+awk -v version="$next" '
+  previous == "name = \"mcp-ssh\"" && /^version = "/ { $0 = "version = \"" version "\"" }
+  { previous = $0 }
+  1' Cargo.lock >"$work/Cargo.lock"
+# The environment, not `-v`: awk would read a backslash in the line as an escape.
+LINE="$line" awk -v from="($since)" -v to="($compare/v$next...HEAD)" '
+  !done && (at = index($0, from)) {
+    print substr($0, 1, at - 1) to substr($0, at + length(from))
+    $0 = ENVIRON["LINE"]
+    done = 1
+  }
+  1' CHANGELOG.md >"$work/CHANGELOG.md"
+{ echo "# $next — $today"; tail -n +2 "$unreleased"; } >"$work/page"
+
+for file in Cargo.toml Cargo.lock CHANGELOG.md; do
+  ! cmp -s "$file" "$work/$file" || fail "found no version to bump in $file"
+done
+
+# `cat`, not `mv`: each file keeps its mode.
+for file in Cargo.toml Cargo.lock CHANGELOG.md; do
+  cat "$work/$file" >"$file"
+done
+cat "$work/page" >"$page"
+cat >"$unreleased" <<'PAGE'
+# Unreleased
+
+<!-- Before a release, replace this comment with one paragraph on what it brings. `bin/release` puts its first sentence in CHANGELOG.md, and refuses to run without it. -->
+PAGE
+
+cat <<MSG
+$current -> $next is in the working tree; nothing is committed. CHANGELOG.md says:
+
+$line
+
+Left to do:
+  1. Read $page. A breaking change needs an **Upgrading** section.
+     The release page it makes: bin/release-notes $next
+  2. bin/check, then a pull request.
+  3. Once it is merged: git tag -a v$next -m v$next <merge commit> && git push origin v$next
+MSG

@@ -1,19 +1,34 @@
 //! `delete`: unlink a file or symlink, remove an empty directory, or — only with
 //! `recursive=true` — a whole tree. A symlink is never followed.
+use std::path::Path;
+
 use tokio::fs;
 
+use super::guards::FileGuards;
+use super::open::refuse_live;
 use super::{FileError, FileOutcome, io_err};
 
-pub async fn delete(path: &str, recursive: bool) -> Result<FileOutcome, FileError> {
+pub async fn delete(
+    guards: &FileGuards,
+    path: &str,
+    recursive: bool,
+) -> Result<FileOutcome, FileError> {
     // `link/` resolves *through* the link (POSIX trailing-slash rule): lstat said
     // "directory" and remove_dir_all emptied the target. Strip the slashes so the
     // name we classify and remove is the link itself.
     let target = strip_trailing_slashes(path);
+    // An `edit` under way would bring the file back. (Of a directory this holds only
+    // its own name: a change inside one being removed fails or is removed too.)
+    let _held = guards
+        .hold([Path::new(target)])
+        .await
+        .map_err(io_err("delete", path))?;
     // symlink_metadata, not metadata: a symlink must be unlinked, never followed —
     // and a dangling one stays deletable.
     let meta = fs::symlink_metadata(target)
         .await
         .map_err(io_err("delete", path))?;
+    refuse_live(&guards.live, "delete", path, &meta).await?;
     if !meta.is_dir() {
         fs::remove_file(target)
             .await

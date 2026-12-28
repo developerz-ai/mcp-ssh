@@ -15,9 +15,10 @@ stays light and responsive.
 
 ## Tools (three, constant)
 - `bash` — run a command. `cmd`, `cwd?`, `timeout?`, `bg?`, `interactive?`, `title?`.
-- `job` — manage background jobs. `action` (`poll`/`list`/`kill`), `id?`, `cursor?`, `limit?`.
-- `file` — file ops. `action` (`read`/`write`/`append`/`delete`/`list`/`grep`/`move`),
-  `path?`, `content?`, `pattern?`, `recursive?`, `src?`, `dest?`, `cursor?`, `limit?`.
+- `job` — manage background jobs. `action` (`poll`/`list`/`kill`), `id?`, `wait?`, `cursor?`, `limit?`.
+- `file` — file ops. `action` (`read`/`edit`/`write`/`append`/`delete`/`list`/`grep`/`move`),
+  `path?`, `old?`, `new?`, `replace_all?`, `content?`, `pattern?`, `recursive?`, `src?`, `dest?`,
+  `cursor?`, `limit?`.
 
 ## Execution model
 `bash` returns inline if the command finishes within the inline window (default 2s); slower
@@ -25,10 +26,11 @@ commands auto-background to a job id.
 
 ```
 # fast / reads:    bash  cmd="..."
-# long-running:    bash  bg=true  title="build"  cmd="cd <repo> && ..."   then:  job action="poll" id="<job-id>"
+# long-running:    bash  bg=true  title="build"  cmd="cd <repo> && ..."   then:  job action="poll" id="<job-id>" wait=60
 ```
 
-- Anything >2s ⇒ `bg=true`, poll with `job action="poll"`.
+- Anything >2s ⇒ `bg=true`, then `job action="poll" wait=60`: it answers when the job finishes, or
+  after 60s with the output so far. Never poll in a tight loop.
 - **Paging is newest-first.** No `cursor` ⇒ the latest page (≤200 lines, ≤64 KiB) — what the job is
   doing now. Older output exists ⇒ the reply ends
   `[latest N lines shown; earlier output: job(action="poll", id="…", cursor=C)]`; make that exact
@@ -42,7 +44,9 @@ commands auto-background to a job id.
 - `title="deploy-check"` labels the job id (`deploy-check-HH-MM-SS`). Keep titles secret-free.
 - Output past 256 MiB kills the job — redirect huge output to a file. Finished jobs are kept 24h.
 - Strict params: an unknown param or `action` is an error, never silently ignored.
-- Use `file` for reads/edits/search (`grep` with `recursive=true`), not shelling out. `delete` of a
+- Use `file` for reads/edits/search (`grep` with `recursive=true`), not shelling out. To change part
+  of a file use `edit`: `old` is the exact text and must occur once (else add context, or
+  `replace_all=true`). `delete` of a
   non-empty directory needs `recursive=true` (symlinks are never followed); `move` never
   overwrites — `dest` is the full new path.
 

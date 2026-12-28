@@ -233,17 +233,18 @@ fn load_file(path: &Path) -> Result<FileConfig, ConfigError> {
     }
 }
 
-/// The parser's message and line, without the source excerpt `toml`'s `Display`
-/// prints: that excerpt is the offending line verbatim, which for a broken
-/// `pass = …` line is the password — headed for journald and error tracking.
+/// The parser's message and line, without any of the file's text: the excerpt
+/// `toml`'s `Display` prints and the value a type error quotes (`pass = 1234` →
+/// "invalid type: integer `1234`") can both be the password — headed for journald
+/// and error tracking. Hence the message only up to its first quote.
 fn parse_error(source: &str, error: &toml::de::Error) -> ConfigError {
-    let line = error.span().map(|span| {
-        source[..span.start.min(source.len())]
-            .lines()
-            .count()
-            .max(1)
-    });
-    let message = error.message().lines().next().unwrap_or("invalid TOML");
+    let line = error
+        .span()
+        .and_then(|span| source.get(..span.start))
+        .map(|before| before.matches('\n').count() + 1);
+    let message = error.message().split(['`', '"', '\'', '\n']).next();
+    let message = message.unwrap_or("invalid TOML").trim_end();
+    let message = message.trim_end_matches(", expected");
     ConfigError::Parse(match line {
         Some(line) => format!("line {line}: {message}"),
         None => message.to_string(),

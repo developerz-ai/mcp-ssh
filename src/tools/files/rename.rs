@@ -1,18 +1,18 @@
 //! `move`: rename `src` to `dest`, never clobbering, never leaving stray
 //! directories from a move that was always going to fail, and falling back to
 //! copy+remove for a regular file across filesystems.
-use std::ffi::CString;
-use std::fs::Metadata;
 use std::io::{Error, ErrorKind};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
-use super::write::temp_sibling;
-use super::{FileError, FileOutcome, ensure_parent, io_err};
+use super::access::keep_access;
+use super::guards::FileGuards;
+use super::open::{open_regular, refuse_live, temp_sibling};
+use super::{FileError, FileOutcome, c_path, ensure_parent, io_err};
+use crate::db::LiveFiles;
 
-pub async fn rename(src: &str, dest: &str) -> Result<FileOutcome, FileError> {
+pub async fn rename(guards: &FileGuards, src: &str, dest: &str) -> Result<FileOutcome, FileError> {
     // Every check that can fail runs before `ensure_parent`, so a doomed move
     // (missing source, dir into itself, occupied dest) creates nothing.
     let src_meta = match fs::symlink_metadata(src).await {
@@ -24,6 +24,7 @@ pub async fn rename(src: &str, dest: &str) -> Result<FileOutcome, FileError> {
         }
         Err(e) => return Err(io_err("move", src)(e)),
     };
+    refuse_live(&guards.live, "move", src, &src_meta).await?;
     if src_meta.is_dir() && dest_inside(Path::new(src), Path::new(dest)).await {
         return Err(FileError::MoveIntoItself {
             src: src.to_string(),
@@ -43,12 +44,18 @@ pub async fn rename(src: &str, dest: &str) -> Result<FileOutcome, FileError> {
         Err(e) => return Err(io_err("move to", dest)(e)),
     }
     ensure_parent(dest).await?;
+    // From here on: an `edit` under way would leave a second file at `src`, and an
+    // `append` could reach `src` after a copy has read it.
+    let _held = guards
+        .hold([Path::new(src), Path::new(dest)])
+        .await
+        .map_err(io_err("move", src))?;
     match rename_noreplace(src.into(), dest.into()).await {
         Ok(()) => {}
         // The pre-check above is advisory; this is the race-free refusal.
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => return Err(destination_exists(dest)),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            copy_across(src, dest, &src_meta).await?;
+            copy_across(&guards.live, src, dest).await?;
         }
         Err(e) => return Err(io_err("move", src)(e)),
     }
@@ -68,21 +75,24 @@ fn destination_exists(dest: &str) -> FileError {
 /// (same filesystem as `dest`), fsync, no-replace rename into place, then remove
 /// `src`. A directory or symlink is refused typed — copying a tree (or a link's
 /// target) is `mv`'s job, not this tool's.
-async fn copy_across(src: &str, dest: &str, src_meta: &Metadata) -> Result<(), FileError> {
-    if !src_meta.is_file() {
+async fn copy_across(live: &LiveFiles, src: &str, dest: &str) -> Result<(), FileError> {
+    let named = fs::symlink_metadata(src)
+        .await
+        .map_err(io_err("move", src))?;
+    if !named.is_file() {
         return Err(FileError::CrossDeviceUnsupported {
             src: src.to_string(),
             dest: dest.to_string(),
         });
     }
+    let (mut input, src_meta) = open_regular(live, "move", src).await?;
     let (tmp, mut out) = temp_sibling(Path::new(dest), true)
         .await
         .map_err(io_err("move to", dest))?;
     let copied = async {
-        let mut input = fs::File::open(src).await?;
         tokio::io::copy(&mut input, &mut out).await?;
         out.sync_all().await?;
-        fs::set_permissions(&tmp, src_meta.permissions()).await?;
+        keep_access(Path::new(src), &src_meta, &tmp).await?;
         rename_noreplace(tmp.clone(), dest.into()).await
     }
     .await;
@@ -160,13 +170,11 @@ async fn rename_noreplace(src: PathBuf, dest: PathBuf) -> std::io::Result<()> {
     .map_err(Error::other)?
 }
 
-fn c_path(p: &Path) -> std::io::Result<CString> {
-    CString::new(p.as_os_str().as_bytes()).map_err(|_| Error::from(ErrorKind::InvalidInput))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::files::tests::{get_acl, nobody_may_read, set_acl};
+    use std::os::unix::fs::MetadataExt;
 
     #[tokio::test]
     async fn noreplace_refuses_an_existing_dest_with_eexist() {
@@ -190,10 +198,10 @@ mod tests {
         let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
         std::fs::write(&src, "payload").unwrap();
         std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let meta = std::fs::symlink_metadata(&src).unwrap();
         let (s, d) = (src.to_str().unwrap(), dest.to_str().unwrap());
 
-        copy_across(s, d, &meta).await.unwrap();
+        let live = LiveFiles::default();
+        copy_across(&live, s, d).await.unwrap();
         assert!(!src.exists(), "source removed after the copy");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload");
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
@@ -202,12 +210,60 @@ mod tests {
         assert_eq!(leftovers, 1, "no temp file left behind");
     }
 
+    /// A rename keeps the group, so the copy standing in for one must too.
+    #[tokio::test]
+    async fn copy_across_keeps_the_group() {
+        let Some(gid) = crate::tools::files::tests::another_group() else {
+            return; // Nothing to preserve for a user in a single group.
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
+        std::fs::write(&src, "payload").unwrap();
+        std::os::unix::fs::chown(&src, None, Some(gid)).unwrap();
+
+        let (src, dest_path) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        copy_across(&LiveFiles::default(), src, dest_path)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&dest).unwrap().gid(), gid);
+    }
+
+    /// With an ACL the mode alone would let the file's group read it.
+    #[tokio::test]
+    async fn copy_across_keeps_the_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
+        std::fs::write(&src, "payload").unwrap();
+        if !set_acl(&src, c"system.posix_acl_access", &nobody_may_read()) {
+            return; // No ACLs here.
+        }
+        let (src, dest_path) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        copy_across(&LiveFiles::default(), src, dest_path)
+            .await
+            .unwrap();
+        assert_eq!(get_acl(&dest), Some(nobody_may_read()));
+    }
+
+    /// A copy reads its source in this process: never the live database.
+    #[tokio::test]
+    async fn copy_across_never_opens_the_live_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dest) = (dir.path().join("a.db"), dir.path().join("dest"));
+        let db = crate::db::Db::open(&src).unwrap();
+        let (src, dest_path) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        let err = copy_across(&db.live_files(), src, dest_path)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FileError::LiveDatabase { .. }), "{err:?}");
+        assert!(!dest.exists());
+    }
+
     #[tokio::test]
     async fn copy_across_refuses_a_directory_typed() {
         let dir = tempfile::tempdir().unwrap();
-        let meta = std::fs::symlink_metadata(dir.path()).unwrap();
         let dest = dir.path().join("elsewhere");
-        let err = copy_across(dir.path().to_str().unwrap(), dest.to_str().unwrap(), &meta)
+        let (src, dest_path) = (dir.path().to_str().unwrap(), dest.to_str().unwrap());
+        let err = copy_across(&LiveFiles::default(), src, dest_path)
             .await
             .unwrap_err();
         assert!(

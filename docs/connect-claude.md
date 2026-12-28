@@ -1,4 +1,4 @@
-# 🔗 Connect from Claude (Desktop & mobile)
+# 🔗 Connect from Claude (Desktop, web, mobile, Claude Code)
 
 Add mcp-ssh to Claude as a **custom connector** (a remote MCP server). Claude
 runs the OAuth 2.1 login in your browser, then `bash` / `job` / `file` show up
@@ -22,7 +22,7 @@ as tools in any chat.
 | A plan that allows custom connectors | Free, Pro, Max, Team, or Enterprise. **Free is capped at one custom connector.** On **Team/Enterprise** an Owner must add it org-wide first (below). |
 
 > `/mcp` is **bearer-only** — there is no HTTP Basic fallback. Claude (and every
-> spec-compliant GUI client) runs the OAuth 2.1 flow automatically and registers
+> spec-compliant client) runs the OAuth 2.1 flow automatically and registers
 > itself via `/register`, so you do **not** need to pre-create an OAuth client ID
 > or secret. Just enter the URL and log in.
 
@@ -80,7 +80,8 @@ mobile.
 | **Discovery 404 / OAuth never starts** | Proxy only forwards `/mcp`. It must also forward `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`, `/authorize`, `/token`, `/register`. Verify: `curl -fsS https://your-host/.well-known/oauth-authorization-server` returns JSON. See [docs/deploy.md](deploy.md). |
 | **Login page says "Wrong username or password"** | The form takes the `set-auth` credentials (not your Claude account). Each failure costs a short delay; check `journalctl -u mcp-ssh -e` for `login_failed`. |
 | **Login page errors / blank, or 403/400 on connect** | Host not allowed. Set `MCP_SSH_ALLOWED_HOSTS` to your **public hostname** (DNS-rebinding guard) and restart. The 403 body reads `Forbidden: Host header is not allowed` (the rejection isn't logged). |
-| **Worked, then tools go unauthorized after a while** | Access tokens last 24h; Claude silently renews them with a 30-day refresh token, so this should be rare. Tokens survive a server restart (they're persisted in SQLite). A login ends after 90 days however often it renews, and every login ends when the password is changed with `set-auth`, on `mcp-ssh sessions --revoke`, or once after upgrading to v2.0.0 (tokens are now stored hashed) — reconnect the connector (remove/re-add if it doesn't prompt). For headless tokens, re-mint (below). |
+| **Browser shows `{"error":"invalid_request"}` instead of the login page** | The server doesn't know this client any more (a new or restored database, or it was logged out for over a week), or the callback address isn't the one it registered. Remove the connector and add it again. |
+| **Worked, then tools go unauthorized after a while** | Access tokens last 24h and Claude renews them silently, so this should be rare; a server restart doesn't end a login. It ends after 90 days, when someone runs `mcp-ssh set-auth` or `mcp-ssh sessions --revoke`, or when Claude was not used for 30 days. Reconnect the connector (remove/re-add if it doesn't prompt); re-mint a headless token (below). |
 | **Tools don't appear in a chat** | Connector added but not enabled for that conversation. Click **+** → **Connectors** → toggle **mcp-ssh** on. |
 
 Quick reachability check from the public side:
@@ -90,11 +91,18 @@ curl -fsS https://your-host/.well-known/oauth-authorization-server | jq .   # JS
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://your-host/mcp       # 401 ⇒ /mcp is bearer-only, as expected
 ```
 
-## ⌨️ Headless / CLI (no browser)
+## ⌨️ Claude Code
 
-The `claude` CLI, curl, or scripts can't run the browser OAuth flow. Mint a bearer
-non-interactively with [`bin/mcp-token`](../bin/mcp-token) and pass it as an
-`Authorization: Bearer …` header → **[docs/deploy.md#-connect-a-client](deploy.md#-connect-a-client)**.
+It connects from your machine, not from Anthropic's cloud, and runs the login itself:
+
+```bash
+claude mcp add --transport http mcp-ssh https://your-host/mcp
+claude mcp login mcp-ssh        # or /mcp in a session
+```
+
+A script, or curl, has nobody to log in. Mint a bearer (it lasts 24 hours) with
+[`bin/mcp-token`](../bin/mcp-token) and pass it as an `Authorization: Bearer …` header →
+**[docs/deploy.md#-connect-a-client](deploy.md#-connect-a-client)**.
 
 ---
 
@@ -104,3 +112,4 @@ non-interactively with [`bin/mcp-token`](../bin/mcp-token) and pass it as an
 - [Use connectors to extend Claude's capabilities](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)
 - [Build custom connectors via remote MCP servers](https://support.claude.com/en/articles/11503834-build-custom-connectors-via-remote-mcp-servers)
 - [Third-party connectors with remote MCP (claude.com docs)](https://claude.com/docs/connectors/custom/remote-mcp)
+- [Claude Code: connect to MCP servers](https://code.claude.com/docs/en/mcp) (accessed 2026-12-28)

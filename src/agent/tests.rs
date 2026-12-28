@@ -15,6 +15,27 @@ fn control_and_invisible_characters_are_stripped() {
     assert!(!name.as_str().chars().any(char::is_control));
 }
 
+/// A label is what an operator types to revoke an agent and what other agents read:
+/// text that is there but can't be seen belongs in neither.
+#[test]
+fn every_kind_of_invisible_character_is_stripped() {
+    for c in [
+        '\u{034F}',  // combining grapheme joiner
+        '\u{061C}',  // Arabic letter mark (bidi)
+        '\u{115F}',  // Hangul filler
+        '\u{180E}',  // Mongolian vowel separator
+        '\u{206A}',  // deprecated format controls
+        '\u{3164}',  // Hangul filler
+        '\u{FE0F}',  // variation selector
+        '\u{FFF9}',  // interlinear annotation
+        '\u{E0041}', // tag character: ASCII only a machine reads
+        '\u{E0101}', // supplementary variation selector
+    ] {
+        let name = ClientName::parse(&format!("cur{c}sor")).unwrap();
+        assert_eq!(name.as_str(), "cursor", "U+{:04X}", u32::from(c));
+    }
+}
+
 #[test]
 fn whitespace_collapses_and_length_is_bounded() {
     let name = ClientName::parse(&format!("  a \t\t b {}", "z".repeat(500))).unwrap();

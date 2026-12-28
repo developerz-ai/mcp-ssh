@@ -80,6 +80,32 @@ async fn insert_running_writes_the_columns_the_inline_sql_did() {
     assert!(target.interactive, "how a later kill must escalate");
 }
 
+/// The kernel giving a new job a number proves every group that had it is gone.
+#[tokio::test]
+async fn a_new_job_takes_its_number_from_every_older_row() {
+    let repo = repo();
+    seed_raw(
+        &repo,
+        "INSERT INTO jobs (id, status, started_unix, pgid) \
+         VALUES ('old', 'exited', 1, 4242), ('other', 'exited', 1, 4243)",
+    )
+    .await;
+    let pgid = ProcessGroupId::new(4242);
+    repo.insert_running(
+        &JobId::from("new"),
+        &JobMeta::default(),
+        2,
+        pgid,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(columns(&repo, "old").await.pgid, None);
+    assert_eq!(columns(&repo, "other").await.pgid, Some(4243));
+    assert_eq!(columns(&repo, "new").await.pgid, Some(4242));
+}
+
 #[tokio::test]
 async fn finish_records_the_final_state_and_a_bounded_tail() {
     let dir = tempfile::tempdir().unwrap();
@@ -94,7 +120,8 @@ async fn finish_records_the_final_state_and_a_bounded_tail() {
     repo.insert_running(&id, &JobMeta::default(), now_unix(), None, None, false)
         .await
         .unwrap();
-    repo.finish(&id, &log, &JobState::Exited { code: 7 }).await;
+    repo.finish(&id, &log, &JobState::Exited { code: 7 }, None)
+        .await;
 
     let row = columns(&repo, id.as_ref()).await;
     assert_eq!(
@@ -120,7 +147,8 @@ async fn finish_byte_caps_the_tail_of_one_huge_line() {
     repo.insert_running(&id, &JobMeta::default(), now_unix(), None, None, false)
         .await
         .unwrap();
-    repo.finish(&id, &log, &JobState::Exited { code: 0 }).await;
+    repo.finish(&id, &log, &JobState::Exited { code: 0 }, None)
+        .await;
 
     let row = columns(&repo, id.as_ref()).await;
     assert_eq!(row.status, "exited");
@@ -144,6 +172,7 @@ async fn finish_records_the_status_even_when_the_log_is_gone() {
         &id,
         Path::new("/nonexistent.log"),
         &JobState::Exited { code: 3 },
+        None,
     )
     .await;
     let row = columns(&repo, id.as_ref()).await;
@@ -168,6 +197,7 @@ async fn a_recorded_kill_reason_survives_the_waiter_s_exit() {
         &JobState::Failed {
             error: "killed by signal 15".into(),
         },
+        None,
     )
     .await;
     let row = columns(&repo, id.as_ref()).await;
@@ -182,7 +212,8 @@ async fn a_recorded_kill_reason_survives_the_waiter_s_exit() {
     let died = JobState::Failed {
         error: signal_death(15),
     };
-    repo.finish(&id, Path::new("/nonexistent.log"), &died).await;
+    repo.finish(&id, Path::new("/nonexistent.log"), &died, None)
+        .await;
     repo.mark_killed(&id, "killed via mcp-ssh kill")
         .await
         .unwrap();
@@ -203,6 +234,7 @@ async fn find_maps_rows_back_onto_job_state() {
         &JobState::Failed {
             error: "boom".into(),
         },
+        None,
     )
     .await;
 
@@ -309,6 +341,7 @@ async fn a_finished_row_keeps_its_own_state_when_a_kill_is_recorded() {
         &id,
         Path::new("/nonexistent.log"),
         &JobState::Exited { code: 0 },
+        None,
     )
     .await;
     repo.mark_killed(&id, "killed").await.unwrap();
@@ -334,6 +367,7 @@ async fn leftovers_killed_re_records_a_finished_row_only() {
         &done,
         Path::new("/nonexistent.log"),
         &JobState::Exited { code: 0 },
+        None,
     )
     .await;
     for id in [&done, &live] {
@@ -400,6 +434,7 @@ async fn reap_rows_age_from_the_finish() {
         &fresh,
         Path::new("/nonexistent.log"),
         &JobState::Exited { code: 0 },
+        None,
     )
     .await;
 
@@ -438,6 +473,7 @@ async fn listing_filters_active_unless_all() {
         &b,
         Path::new("/nonexistent.log"),
         &JobState::Exited { code: 0 },
+        None,
     )
     .await;
 

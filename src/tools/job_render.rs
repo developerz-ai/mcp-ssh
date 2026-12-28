@@ -14,13 +14,23 @@ pub(super) fn run(result: Result<RunResult, JobError>, background: bool) -> Call
     match result {
         Ok(RunResult::Inline { id, state, page }) => ok(state_and_page(&id, &state, &page)),
         Ok(RunResult::Backgrounded { id }) if background => ok(format!(
-            "job {id} started in the background. Monitor it with job(action=\"poll\", id=\"{id}\")."
+            "job {id} started in the background. {}",
+            follow_with(&id)
         )),
         Ok(RunResult::Backgrounded { id }) => ok(format!(
-            "job {id} still running after the inline window. Monitor it with job(action=\"poll\", id=\"{id}\")."
+            "job {id} still running after the inline window. {}",
+            follow_with(&id)
         )),
         Err(e) => err(job_error(&e)),
     }
+}
+
+/// The next call for a job that is still running. It names `wait`: without it an
+/// agent waiting for the result spends a call on every look.
+fn follow_with(id: &JobId) -> String {
+    format!(
+        "Monitor it with job(action=\"poll\", id=\"{id}\"); add wait=60 to wait up to 60s for it to finish."
+    )
 }
 
 /// A `job(action="poll")` reply. `foreign` labels the job's owner when that is
@@ -71,12 +81,12 @@ pub(super) fn list(
             },
         })
         .collect();
-    let mut out = presence(caller, active);
-    out.push('\n');
-    match serde_json::to_string_pretty(&rows) {
-        Ok(json) => out.push_str(&json),
+    // One job a line: indenting every field made a full page half as big again.
+    let rows: Vec<String> = match rows.iter().map(serde_json::to_string).collect() {
+        Ok(rows) => rows,
         Err(e) => return err(format!("could not render the job list: {e}")),
-    }
+    };
+    let mut out = format!("{}\n[{}]", presence(caller, active), rows.join(",\n"));
     if let Some(next) = list.next_cursor {
         out.push_str(&format!(
             "\n[older jobs: job(action=\"list\", cursor={next})]"

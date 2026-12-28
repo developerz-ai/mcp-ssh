@@ -95,3 +95,6 @@ impl http_body::Body for Revalidated {
         self.inner.size_hint()
     }
 }
+
+#[cfg(test)]
+mod tests;

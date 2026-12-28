@@ -1,9 +1,22 @@
 [Unit]
 Description=mcp-ssh MCP server (executes shell commands locally)
 After=network.target
+# Often the only door to the host: never give up restarting (see Restart=).
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# The server says when it listens, so `systemctl start` returns once it is
+# reachable, and fails when it is not. Only the server itself may say so: agent
+# commands run in this cgroup too.
+Type=notify
+NotifyAccess=main
+# Ready comes after a schema upgrade and its snapshot of the database. The default
+# 90 s could cut a slow one short, on every retry.
+TimeoutStartSec=15min
+# The server pings from its async runtime; miss 5 minutes of pings and systemd
+# restarts it. Generous on purpose: that restart kills every running job, and a
+# job that starves the host for a minute must not trigger it.
+WatchdogSec=300
 User=mcp-ssh
 Group=mcp-ssh
 ExecStart=/usr/bin/mcp-ssh serve
@@ -20,8 +33,13 @@ StateDirectoryMode=0700
 # GlitchTip error tracking (SENTRY_DSN / SENTRY_ENVIRONMENT) is injected via
 # this env file; unset SENTRY_DSN ⇒ disabled no-op client.
 EnvironmentFile=-/etc/mcp-ssh/mcp-ssh.env
-Restart=on-failure
+# `always`, not `on-failure`: a stray SIGTERM (`pkill mcp-ssh`) is a clean exit.
+# `systemctl stop` still stops it.
+Restart=always
 RestartSec=5
+# A job the kernel OOM-kills takes only itself down. The default (`stop`) would
+# restart the server and so kill every other job.
+OOMPolicy=continue
 # Stopping the service kills every process in its cgroup — background jobs
 # included. They do not outlive a stop/restart. The server drains in-flight
 # requests for up to 10 s before exiting; 20 s leaves headroom before SIGKILL.

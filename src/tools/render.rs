@@ -5,7 +5,8 @@
 use std::path::Path;
 
 use super::files::{
-    FileError, FileOutcome, Listing, MAX_SHELL_OUTPUT_BYTES, PageEnd, ReadPage, ShError,
+    FileError, FileOutcome, Listing, MAX_EDIT_BYTES, MAX_SHELL_OUTPUT_BYTES, PageEnd, ReadPage,
+    ShError,
 };
 
 /// The text a finished file op reads as.
@@ -18,6 +19,13 @@ pub(super) fn render_file(outcome: FileOutcome) -> String {
         FileOutcome::NoMatches => "[grep: no matches]".to_string(),
         FileOutcome::Wrote { path, bytes } => format!("wrote {bytes} bytes to {path}"),
         FileOutcome::Appended { path, bytes } => format!("appended {bytes} bytes to {path}"),
+        FileOutcome::Edited {
+            path,
+            replacements: 1,
+        } => format!("replaced 1 occurrence in {path}"),
+        FileOutcome::Edited { path, replacements } => {
+            format!("replaced {replacements} occurrences in {path}")
+        }
         FileOutcome::Deleted { path } => format!("deleted {path}"),
         FileOutcome::Moved { src, dest } => format!("moved {src} -> {dest}"),
     }
@@ -76,10 +84,34 @@ pub(super) fn render_file_error(e: &FileError) -> String {
             format!("{path} is a directory — use file(action=\"list\", path=\"{path}\") instead")
         }
         FileError::NotRegularFile { path } => format!(
-            "{path} is not a regular file (a device, FIFO or socket) — read only pages regular files"
+            "{path} is not a regular file (a device, FIFO or socket) — use the bash tool for it"
+        ),
+        FileError::LiveDatabase { path } => format!(
+            "{path} is, or holds, the database this mcp-ssh server is running on — nothing was opened or changed, as either could break it; to look inside, run `mcp-ssh backup <dest>` with the bash tool and read that copy"
         ),
         FileError::ReadTimedOut { .. } => {
             format!("{e} — read from a smaller cursor, or grep for what you need")
+        }
+        FileError::NotUtf8 { path } => {
+            format!("{path} is not valid UTF-8 — nothing was changed; edit only takes text files")
+        }
+        FileError::TooLargeToEdit { path } => format!(
+            "{path} is over edit's {} MiB limit, or would be afterwards — nothing was changed; use sed through the bash tool",
+            MAX_EDIT_BYTES / (1024 * 1024)
+        ),
+        FileError::TextNotFound { path, crlf } => format!(
+            "`old` was not found in {path} — nothing was changed; {}",
+            if *crlf {
+                "its lines end in CRLF, which read does not show: write each line break in `old` and `new` as \\r\\n"
+            } else {
+                "it must match the file exactly, whitespace included"
+            }
+        ),
+        FileError::TextNotUnique { path, at_least } => format!(
+            "`old` occurs at least {at_least} times in {path} — nothing was changed; add surrounding lines to `old` until it is unique, or pass replace_all=true"
+        ),
+        FileError::ChangedMeanwhile { .. } => {
+            format!("{e} — nothing was written; read it again, then retry")
         }
         FileError::DirectoryNotEmpty { path } => format!(
             "{path} is a non-empty directory — nothing was deleted; pass recursive=true to delete it and everything under it"
