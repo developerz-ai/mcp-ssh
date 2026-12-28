@@ -57,11 +57,18 @@ expect_login_kept() {
   agent_bash check 'echo kept-$((40+2))' | grep -q kept-42 || fail "the login from before was lost"
 }
 
+apply_log_count() {
+  journalctl --sync
+  journalctl -u mcp-ssh-upgrade --no-pager -o json | wc -l
+}
+
 expect_refusal() { # words the installer must say, installer arguments...
-  local words=$1 before out
+  local words=$1 before out applies
   before="$(version 2>/dev/null) $(prop MainPID)" || true
+  applies="$(apply_log_count)"
   shift
   if out="$(installer "$@" 2>&1)"; then fail "installer $* succeeded: $out"; fi
+  [ "$(apply_log_count)" = "$applies" ] || fail "installer $* started the apply unit"
   grep -qF "$words" <<<"$out" || fail "installer $* said: $out"
   [ "$(version 2>/dev/null) $(prop MainPID)" = "$before" ] || fail "installer $* changed something"
 }
@@ -249,12 +256,15 @@ expect_refusal "can't open the database" --upgrade --version "$OLDEST"
 mv "$STATE/mcp-ssh.db" "$STATE/moved.db"
 dropin=/run/systemd/system/mcp-ssh.service.d/db.conf
 mkdir -p "${dropin%/*}"
-printf "db_path = '%s'\n" "$STATE/moved.db" >/tmp/moved.toml
-printf '"db_path" = "%s"\n' "$STATE/moved.db" >/tmp/quoted.toml
-printf '# MCP_SSH_DB=/nowhere\nMCP_SSH_DB="%s"\n' "$STATE/moved.db" >/tmp/moved.env
-for setting in "Environment=MCP_SSH_CONFIG=/tmp/moved.toml" \
-  "Environment=MCP_SSH_CONFIG=/tmp/quoted.toml" \
-  "Environment=MCP_SSH_DB=/nowhere\nEnvironmentFile=/tmp/moved.env" \
+fixtures=/etc/mcp-ssh/rollback-fixtures
+install -d -o mcp-ssh -g mcp-ssh "$fixtures"
+printf "db_path = '%s'\n" "$STATE/moved.db" >"$fixtures/moved.toml"
+printf '"db_path" = "%s"\n' "$STATE/moved.db" >"$fixtures/quoted.toml"
+printf 'MCP_SSH_DB=/nowhere\n' >"$fixtures/first.env"
+printf '# Final assignment wins\nMCP_SSH_DB="%s"\n' "$STATE/moved.db" >"$fixtures/moved.env"
+for setting in "Environment=MCP_SSH_CONFIG=$fixtures/moved.toml" \
+  "Environment=MCP_SSH_CONFIG=$fixtures/quoted.toml" \
+  "Environment=MCP_SSH_DB=/nowhere\nEnvironmentFile=$fixtures/first.env\nEnvironmentFile=-$fixtures/absent.env\nEnvironmentFile=$fixtures/moved.env" \
   "Environment=MCP_SSH_DB=${STATE#/}/moved.db" \
   "WorkingDirectory=$STATE\nEnvironment=MCP_SSH_DB=moved.db" \
   "Environment=MCP_SSH_DB=$STATE/moved.db"; do
@@ -262,6 +272,84 @@ for setting in "Environment=MCP_SSH_CONFIG=/tmp/moved.toml" \
   systemctl daemon-reload
   expect_refusal "can't open the database" --upgrade --version "$OLDEST"
 done
+
+step "quoted paths select the actual running database"
+for spelling in apostrophe escape environment; do
+  case "$spelling" in
+    apostrophe)
+      custom="$STATE/operator's.db"
+      printf 'db_path = "%s"\n' "$custom" >"$fixtures/custom.toml"
+      ;;
+    escape)
+      custom="$STATE/escaped space.db"
+      printf 'db_path = "%s/escaped\\u0020space.db"\n' "$STATE" >"$fixtures/custom.toml"
+      ;;
+    environment) custom="$STATE/environment space.db" ;;
+  esac
+  if [ "$spelling" = environment ]; then
+    printf '[Service]\nEnvironment="MCP_SSH_DB=%s"\n' "$custom" >"$dropin"
+  else
+    install -m 600 -o mcp-ssh -g mcp-ssh /etc/mcp-ssh/config.toml "$fixtures/auth.toml"
+    printf '\n' >>"$fixtures/auth.toml"
+    cat "$fixtures/custom.toml" >>"$fixtures/auth.toml"
+    printf '[Service]\nEnvironment=MCP_SSH_CONFIG=%s/auth.toml\n' "$fixtures" >"$dropin"
+  fi
+  mv "$STATE/moved.db" "$custom"
+  systemctl daemon-reload
+  systemctl start mcp-ssh
+  healthy 10 || fail "$spelling fixture did not start"
+  expect_refusal "can't open the database" --upgrade --version "$OLDEST"
+  if [ "$spelling" = environment ]; then
+    # A compatible file named by reloaded settings is not the live database.
+    cp -p "$STATE/mcp-ssh.db.v5.bak" "$STATE/stale.db"
+    printf '[Service]\nEnvironment=MCP_SSH_DB=%s/stale.db\n' "$STATE" >"$dropin"
+    systemctl daemon-reload
+    expect_refusal 'cannot establish database compatibility' --upgrade --version "$OLDEST"
+    rm "$STATE/stale.db"
+  fi
+  systemctl stop mcp-ssh
+  mv "$custom" "$STATE/moved.db"
+done
+
+step "missing database, corrupt snapshot source and unexpected probe failure are inconclusive"
+rm -r "$fixtures"
+printf '[Service]\nEnvironment=MCP_SSH_DB=%s/unproven.db\n' "$STATE" >"$dropin"
+systemctl daemon-reload
+expect_refusal 'cannot establish database compatibility' --upgrade --version "$OLDEST"
+printf 'not SQLite\n' >"$STATE/unproven.db"
+expect_refusal 'cannot establish database compatibility' --upgrade --version "$OLDEST"
+rm "$STATE/unproven.db"
+# A valid SQLite database with an older schema makes sessions fail without the newer-schema verdict.
+runuser -u mcp-ssh -- python3 -I -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE fixture (id)")' "$STATE/unproven.db"
+expect_refusal 'cannot establish database compatibility' --upgrade --version "$OLDEST"
+rm "$STATE/unproven.db"
+
+step "a schema change only in the WAL blocks rollback without changing the live WAL"
+cp -p "$STATE/mcp-ssh.db.v5.bak" "$STATE/wal-only.db"
+printf '[Service]\nEnvironment=MCP_SSH_DB=%s/wal-only.db\n' "$STATE" >"$dropin"
+systemctl daemon-reload
+coproc WAL_WRITER { runuser -u mcp-ssh -- python3 -I -c '
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA wal_autocheckpoint=0")
+    db.execute("PRAGMA user_version=999")
+    print("ready", flush=True)
+    sys.stdin.readline()
+' "$STATE/wal-only.db"; }
+writer=$WAL_WRITER_PID
+read -r -t 10 ready <&"${WAL_WRITER[0]}" && [ "$ready" = ready ] || fail 'WAL writer not ready'
+# The main SQLite header still carries the compatible schema number (big-endian at byte 60).
+python3 -I -c 'import sys; f = open(sys.argv[1], "rb"); f.seek(60); assert int.from_bytes(f.read(4), "big") == 5' "$STATE/wal-only.db"
+wal_before="$(sha256sum "$STATE/wal-only.db"{,-wal})"
+expect_refusal "can't open the database" --upgrade --version "$OLDEST"
+[ "$(sha256sum "$STATE/wal-only.db"{,-wal})" = "$wal_before" ] || fail 'the source database or WAL changed'
+printf '\n' >&"${WAL_WRITER[1]}"
+wait "$writer"
+rm -f "$STATE/wal-only.db"{,-wal,-shm}
+
+printf '[Service]\nEnvironment=MCP_SSH_DB=%s/moved.db\n' "$STATE" >"$dropin"
+systemctl daemon-reload
 
 step "the restore steps of docs/deploy.md stop at a copy that is not there"
 systemctl start mcp-ssh # still with its database elsewhere

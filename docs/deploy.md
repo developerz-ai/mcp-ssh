@@ -68,7 +68,12 @@ The same command with the release to go back to:
 curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash -s -- --upgrade --version X.Y.Z
 ```
 
-If the newer release changed the database schema, the older one can't open the database and the installer refuses, touching nothing. The newer release saved the old database first, as `mcp-ssh.db.v<N>.bak` beside it (beside the real file if the path is a symlink; the newest two are kept). [Restore](#backup-and-restore) that file, with the installer line in those steps uncommented. What was written since the upgrade is lost.
+Before replacing the package or restarting the service, the installer asks the target release to open a private, consistent copy of the service database, including committed changes from its write-ahead log. The target binary never opens the live database.
+
+- **Can't open the database:** A later release changed its schema. The newer release saved the old database as `mcp-ssh.db.v<N>.bak` beside the real database file (the newest two are kept). [Restore](#backup-and-restore) that file with the installer line uncommented. This loses what was written since the upgrade.
+- **Cannot establish database compatibility:** The installed package and service stay unchanged. Check that the service points to an existing database and that a running service has that same file open. Check that the host has JSON-capable `busctl` and `/usr/bin/python3` with `sqlite3` and `tomllib` (Python 3.11 or newer), or `tomli` from the distro's `python3-tomli` package on older Python. The installer does not install these prerequisites. A missing or unreadable database, an incomplete copy, or an unexpected error from the target release also blocks rollback; none of these proves a schema mismatch.
+
+Preflight supports the packaged service command, systemd environment overrides and environment files, and `db_path` in TOML. It refuses configurations it cannot resolve safely, including private temporary paths, custom filesystem mappings and startup hooks. Do not change the unit, its configuration, or its database while the rollback is running.
 
 ## 🩺 Verify / debug with curl
 

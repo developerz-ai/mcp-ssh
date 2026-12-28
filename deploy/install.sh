@@ -80,38 +80,184 @@ came_up() {
   return 1
 }
 
-# A variable as the service gets it: the env files win over Environment=.
-service_env() { # name
-  {
-    systemctl show -p Environment --value mcp-ssh | tr ' ' '\n'
-    systemctl show -p EnvironmentFiles --value mcp-ssh | sed 's/ (ignore_errors=.*//' \
-      | xargs -rd '\n' grep -hs '' || true
-  } | sed -nE "s/^[[:space:]\"']*$1=[\"']?([^\"']*[^\"'[:space:]])[\"']?[[:space:]]*\$/\\1/p" | tail -n1
+# Use typed D-Bus properties and let systemd itself parse EnvironmentFile=.
+snapshot_database() {
+  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin timeout -k 5s 90s \
+    /usr/bin/python3 -I - "$WORK/probe.db" <<'PY'
+import glob
+import json
+import os
+from pathlib import Path
+import pwd
+import sqlite3
+import stat
+import subprocess
+import sys
+
+BUS = "org.freedesktop.systemd1"
+KEYS = ("MCP_SSH_CONFIG", "MCP_SSH_DB")
+
+def bus(path, interface, method, arg):
+    return json.loads(subprocess.check_output([
+        "busctl", "--system", "--json=short", "--timeout=5s", "call", BUS,
+        path, interface, method, "s", arg
+    ]))["data"][0]
+
+unit = bus("/org/freedesktop/systemd1", BUS + ".Manager", "LoadUnit", "mcp-ssh.service")
+
+def properties(interface):
+    return {key: value["data"] for key, value in bus(
+        unit, "org.freedesktop.DBus.Properties", "GetAll", BUS + "." + interface
+    ).items()}
+
+def service_state():
+    p, u = properties("Service"), properties("Unit")
+    pid, state = p["MainPID"], u["ActiveState"]
+    if (u["LoadState"] != "loaded" or u["NeedDaemonReload"] or u["Job"][0]
+            or u.get("JoinsNamespaceOf")
+            or not ((state == "active" and pid > 1)
+                    or (state in ("inactive", "failed") and pid == 0))):
+        raise ValueError("unsupported or unstable service state")
+    return p, (pid, state, u["InvocationID"])
+
+def relevant(item):
+    return item.partition("=")[0] in KEYS
+
+def resolver_command(p):
+    # Do not approximate mounts or commands that could change the database at startup.
+    unsupported = (
+        "RootDirectory", "RootImage", "RootEphemeral", "BindPaths", "BindReadOnlyPaths",
+        "MountImages", "ExtensionImages", "ExtensionDirectories", "TemporaryFileSystem",
+        "InaccessiblePaths", "DynamicUser", "PrivateUsers", "PAMName", "ExecCondition",
+        "ExecStartPre", "ExecStartPost", "OpenFile", "SELinuxContext", "AppArmorProfile",
+        "SmackProcessLabel", "PrivateDevices",
+    )
+    starts = p["ExecStart"]
+    if (any(p.get(key) for key in unsupported)
+            or p["ProtectHome"] not in ("no", "", "read-only")
+            or any(entry[2] for entry in p.get("ExecStartEx", []))
+            or len(starts) != 1 or starts[0][:2] != ["/usr/bin/mcp-ssh", ["/usr/bin/mcp-ssh", "serve"]]):
+        raise ValueError("unsupported service settings")
+    user = p["User"]
+    account = pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user)
+    if account.pw_uid == 0:
+        raise ValueError("the resolver needs an unprivileged service user")
+    command = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+               "--service-type=exec", "-p", "RuntimeMaxSec=15s", "-p", "TimeoutStartSec=15s",
+               "-p", "NoNewPrivileges=yes", "-p", "User=" + user,
+               "-p", "WorkingDirectory=" + (p["WorkingDirectory"] or "/"),
+               "-p", "UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT"]
+    if p["Group"]:
+        command += ["-p", "Group=" + p["Group"]]
+    if p["SupplementaryGroups"]:
+        command += ["-p", "SupplementaryGroups=" + " ".join(p["SupplementaryGroups"])]
+    command += ["--setenv=" + value for value in p["Environment"] if relevant(value)]
+    passed = [key for key in p["PassEnvironment"] if key in KEYS]
+    if passed:
+        command += ["-p", "PassEnvironment=" + " ".join(passed)]
+    for path, optional in p["EnvironmentFiles"]:
+        command += ["-p", "EnvironmentFile=" + ("-" if optional else "") + path]
+    return command + ["/usr/bin/python3", "-I", "-"]
+
+RESOLVE = """
+import json
+import os
+import stat
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+def path_for(raw):
+    absolute = os.path.join(os.getcwd(), raw)
+    path = os.path.realpath(absolute)
+    for name in (os.path.normpath(absolute), path):
+        if name in ('/tmp', '/var/tmp') or name.startswith(('/tmp/', '/var/tmp/')):
+            raise ValueError('private temporary paths are not supported')
+    return path
+
+for entry in unset:
+    key, sep, value = entry.partition('=')
+    if not sep or os.environ.get(key) == value:
+        os.environ.pop(key, None)
+
+# Like Config::load, check the config even when an env override wins.
+path_for(os.getcwd())
+config = os.environ.get('MCP_SSH_CONFIG', '/etc/mcp-ssh/config.toml')
+path_for(config)
+try:
+    fd = os.open(config, os.O_RDONLY | os.O_NONBLOCK)
+except FileNotFoundError:
+    settings = {}
+else:
+    with os.fdopen(fd, 'rb') as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError('configuration is not a regular file')
+        settings = tomllib.load(file)
+
+configured = settings.get('db_path', '/var/lib/mcp-ssh/mcp-ssh.db')
+raw = os.environ.get('MCP_SSH_DB', configured)
+if not isinstance(configured, str) or not raw or raw.startswith('file:'):
+    raise ValueError('not a database filesystem path')
+path = path_for(raw)
+info = os.stat(raw)
+if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, os.stat(path)):
+    raise ValueError('database is not an existing regular file')
+print(json.dumps([path, info.st_dev, info.st_ino]))
+"""
+
+def check_identity(path, identity, pid):
+    def matches(name):
+        info = os.stat(name)
+        return stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == identity
+
+    if not matches(path):
+        raise ValueError("database path changed")
+    if pid:
+        for fd in glob.glob(f"/proc/{pid}/fd/*"):
+            try:
+                # Inode alone is not enough: a hard link can have a different WAL.
+                if os.readlink(fd) == path and matches(fd):
+                    return
+            except FileNotFoundError:
+                continue
+        raise ValueError("configured database is not open in the running service")
+
+p, state = service_state()
+unset = [entry for entry in p["UnsetEnvironment"] if relevant(entry)]
+path, dev, ino = json.loads(subprocess.check_output(
+    resolver_command(p), input=f"unset = {unset!r}\n{RESOLVE}", text=True, timeout=40
+))
+check_identity(path, (dev, ino), state[0])
+# A read transaction includes committed WAL frames. immutable=1 could miss them.
+with sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=5) as database:
+    database.execute("VACUUM INTO ?", (sys.argv[1],))
+check_identity(path, (dev, ino), state[0])
+after, after_state = service_state()
+settings = ("WorkingDirectory", "Environment", "EnvironmentFiles", "PassEnvironment",
+            "UnsetEnvironment")
+if after_state != state or any(after[key] != p[key] for key in settings):
+    raise ValueError("service changed during snapshot")
+PY
 }
 
-# The real path of a file named in the service's settings, where a relative one
-# starts from its working directory.
-service_path() { # path
-  local dir
-  dir="$(systemctl show -p WorkingDirectory --value mcp-ssh)"
-  dir="${dir#!}" # "!": the directory may be missing, and then it is /
-  if [ "$dir" = '~' ]; then
-    dir="$(getent passwd "$(systemctl show -p User --value mcp-ssh)" | cut -d: -f6)"
+# 0: proven compatible, 2: proven newer schema, anything else: inconclusive.
+probe_schema() {
+  local status
+  snapshot_database || return 1
+  dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/mcp-ssh >"$WORK/mcp-ssh" || return 1
+  chmod 700 "$WORK/mcp-ssh" || return 1
+  : >"$WORK/empty.toml" || return 1
+  if timeout -k 5s 30s env -i PATH=/usr/bin:/bin MCP_SSH_DB="$WORK/probe.db" \
+    MCP_SSH_CONFIG="$WORK/empty.toml" "$WORK/mcp-ssh" sessions >"$WORK/probe" 2>&1; then
+    return 0
+  else
+    status=$?
   fi
-  (cd "${dir:-/}" 2>/dev/null || cd /; realpath -m "$1")
-}
-
-# Where the server keeps its database, resolved as the server does. The real path:
-# SQLite keeps the write-ahead log beside that, not beside a symlink.
-database() {
-  local db conf
-  db="$(service_env MCP_SSH_DB)"
-  if [ -z "$db" ]; then
-    conf="$(service_env MCP_SSH_CONFIG)"
-    db="$(sed -nE "s/^[[:space:]]*[\"']?db_path[\"']?[[:space:]]*=[[:space:]]*[\"']([^\"']+).*/\\1/p" \
-      "$(service_path "${conf:-$CONF}")" 2>/dev/null)" || true
-  fi
-  service_path "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"
+  [ "$status" -eq 1 ] || return 1
+  grep -qE '^Error: database schema v[0-9]+ is newer than this binary supports \(v[0-9]+\)' \
+    "$WORK/probe" && return 2
+  return 1
 }
 
 # The part of --upgrade that restarts the service. It runs as
@@ -142,8 +288,16 @@ apply_upgrade() { # <work dir> <deb> <new version> <previous version>
 
 # Replace the installed package ($INSTALLED) with $DEB, in $WORK.
 upgrade() {
-  local new="${DEB_NAME#mcp-ssh_}" wait=(--wait) failed=false pid db since
-  new="${new%_*}"
+  local new wait=(--wait) failed=false pid since downgrade=false comparison schema=0
+  new="$(dpkg-deb -f "$DEB" Version)" || die "cannot read the candidate package version"
+  [ -n "$new" ] && dpkg --validate-version "$new" && dpkg --validate-version "$INSTALLED" \
+    || die "cannot determine whether the package replacement is a downgrade"
+  if dpkg --compare-versions "$new" lt "$INSTALLED"; then
+    downgrade=true
+  else
+    comparison=$?
+    [ "$comparison" -eq 1 ] || die "cannot compare package versions"
+  fi
   # A restart ends every job, so not for nothing. A running binary that was
   # replaced on disk no longer reads as /usr/bin/mcp-ssh.
   pid="$(systemctl show -p MainPID --value mcp-ssh)"
@@ -152,21 +306,18 @@ upgrade() {
     echo "mcp-ssh $new is already installed and up. Nothing to do."
     return
   fi
-  # A release older than the database's schema refuses to start. Ask the new
-  # binary now, before anything changes, and about a copy: releases up to 2.2.0
-  # can delete a running server's write-ahead log when they close the database.
-  db="$(database)"
-  if [ -f "$db" ]; then
-    dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/mcp-ssh >"$WORK/mcp-ssh"
-    chmod 700 "$WORK/mcp-ssh"
-    cp "$db" "$WORK/probe.db"
-    if [ -f "$db-wal" ]; then cp "$db-wal" "$WORK/probe.db-wal"; fi
-    MCP_SSH_DB="$WORK/probe.db" "$WORK/mcp-ssh" sessions >"$WORK/probe" 2>&1 || true
-    rm -f "$WORK"/probe.db*
-  fi
-  if grep -qsF 'newer than this binary supports' "$WORK/probe"; then
+  # Keep the early newer-schema refusal for upgrades, without requiring a
+  # successful probe: sessions does not migrate a database, unlike serve.
+  probe_schema >"$WORK/preflight.log" 2>&1 || schema=$?
+  rm -f "$WORK"/{probe.db,probe.db-wal,probe.db-shm,probe.db-journal,probe,preflight.log,empty.toml,mcp-ssh}
+  if [ "$schema" -eq 2 ]; then
     die "mcp-ssh $new can't open the database: a later release changed its schema. Nothing" \
       "was touched. Restore the snapshot from before that change first (docs/deploy.md, Roll back)"
+  fi
+  if "$downgrade" && [ "$schema" -ne 0 ]; then
+    die "cannot establish database compatibility for rollback to mcp-ssh $new. The package and" \
+      "service are unchanged. Check the service's database settings and preflight prerequisites" \
+      "(docs/deploy.md, Roll back)."
   fi
 
   {

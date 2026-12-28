@@ -1023,41 +1023,62 @@ async fn a_cap_kill_keeps_its_reason_when_the_group_is_slow_to_die() {
 /// on a busy database — still leaves a job that finishes and is recorded.
 #[tokio::test]
 async fn a_cancelled_launch_still_finishes_its_job() {
-    let store = store(Duration::from_secs(5));
-    tokio::time::sleep(Duration::from_millis(100)).await; // let the first reaper pass run
+    let store = store_without_reaper();
+    let (release, busy) = std::sync::mpsc::channel::<()>();
+    let (holding, held) = tokio::sync::oneshot::channel();
     let db = store.repo.db().clone();
     let blocker = tokio::spawn(async move {
-        db.call(|_| {
-            std::thread::sleep(Duration::from_millis(500));
+        db.call(move |_| {
+            let _ = holding.send(());
+            let _ = busy.recv();
             Ok(())
         })
         .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(100),
-        store.run(
-            "echo survived".into(),
-            None,
-            None,
-            false,
-            false,
-            JobMeta::titled("cancel".into()),
-        ),
-    )
-    .await;
-    assert!(cancelled.is_err(), "the launch was cancelled mid-flight");
+    tokio::time::timeout(Duration::from_secs(20), held)
+        .await
+        .expect("the database blocker never acquired the connection")
+        .unwrap();
+
+    let mut launch = Box::pin(store.run(
+        "echo survived".into(),
+        None,
+        None,
+        false,
+        false,
+        JobMeta::titled("cancel".into()),
+    ));
+    // The supervisor tracks the child only after spawn, but cannot persist its row
+    // or acknowledge the launch until we release the database.
+    let tracked = async {
+        loop {
+            if let Some((id, job)) = store.jobs.lock().await.iter().next() {
+                return (id.clone(), job.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (id, job) = tokio::select! {
+        _ = &mut launch => panic!("the launch returned before the database was released"),
+        result = tokio::time::timeout(Duration::from_secs(20), tracked) => {
+            result.expect("the supervisor never tracked the launched job")
+        }
+    };
+    drop(launch);
+    drop(release);
     blocker.await.unwrap().unwrap();
 
-    let mut found = None;
-    for _ in 0..100 {
-        if let Some(job) = store.list(0, None).await.unwrap().jobs.into_iter().next() {
-            found = Some(job.id);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let id = found.expect("the cancelled launch is still a tracked job");
+    supervisor_over(&job).await;
+    assert!(
+        store
+            .list(0, None)
+            .await
+            .unwrap()
+            .jobs
+            .iter()
+            .any(|job| job.id == id),
+        "the cancelled launch is still a tracked job"
+    );
     let (status, code, _, _) = await_row(store.repo.db(), &id).await;
     assert_eq!((status.as_str(), code), ("exited", Some(0)));
     assert_eq!(

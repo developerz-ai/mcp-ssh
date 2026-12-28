@@ -24,7 +24,7 @@ docker build -q -t "$NAME" - <<'EOF'
 FROM debian:bookworm
 RUN apt-get update -qq \
     && apt-get install -y -qq --no-install-recommends \
-        ca-certificates curl dbus iproute2 jq openssl sudo systemd >/dev/null
+        ca-certificates curl dbus iproute2 jq openssl python3 sudo systemd >/dev/null
 STOPSIGNAL SIGRTMIN+3
 CMD ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && exec /lib/systemd/systemd"]
 EOF
