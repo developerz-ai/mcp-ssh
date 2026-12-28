@@ -138,7 +138,12 @@ apply_upgrade() { # <work dir> <deb> <new version> <previous version> <deb of th
     echo "mcp-ssh $3 is installed (was $4). The service was stopped and disabled, and stays so."
     return
   fi
-  install_deb "$2" || die "could not install mcp-ssh $3; the service was not restarted"
+  if ! install_deb "$2"; then
+    # Its files may be in place already, and would run from the next restart on.
+    [ -z "$5" ] || install_deb "$5" \
+      || die "could not install mcp-ssh $3, nor put $4 back; the service was not restarted"
+    die "could not install mcp-ssh $3; the service was not restarted"
+  fi
   # A failed start is not the verdict yet: systemd keeps trying.
   systemctl restart mcp-ssh || true
   if came_up; then

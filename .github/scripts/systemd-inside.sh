@@ -75,9 +75,11 @@ restore_steps() {
 installer() { curl -fsSL "$INSTALL_URL" | bash -s -- "$@"; }
 
 # What mcp-ssh-upgrade.service must have logged in the end, for a caller it outlives.
+# Only from journal_mark on: earlier steps made it say much the same.
+journal_mark() { CURSOR="$(journalctl -q -n 0 --show-cursor | sed -n 's/^-- cursor: //p')"; }
 await_report() { # words
   for _ in $(seq 90); do
-    if journalctl -u mcp-ssh-upgrade -o cat | grep -F "$1" >/dev/null; then return; fi
+    if journalctl -u mcp-ssh-upgrade -o cat --after-cursor="$CURSOR" | grep -F "$1" >/dev/null; then return; fi
     sleep 1
   done
   fail "mcp-ssh-upgrade.service never reported: $1"
@@ -250,6 +252,14 @@ pid="$(prop MainPID)"
 installer --upgrade | grep -q 'Nothing to do' || fail "re-ran an upgrade to the same version"
 [ "$(prop MainPID)" = "$pid" ] || fail "restarted for nothing"
 
+step "a downgrade whose package fails to install leaves the installed release in place"
+cp /tmp/pkg/DEBIAN/postinst /tmp/postinst
+sed -i 's/^set -e$/exit 1/' /tmp/pkg/DEBIAN/postinst
+add_release v8.0.0 "$(repack 8.0.0)"
+mv /tmp/postinst /tmp/pkg/DEBIAN/postinst
+expect_refusal "could not install mcp-ssh 8.0.0-1" --upgrade --version 8.0.0
+cmp -s /usr/bin/mcp-ssh /tmp/new-binary || fail "the wrong binary would start next"
+
 step "a downgrade is refused when the installed release could not be put back"
 installed="/srv/www/repos/$REPO/releases/tags/v9.0.0"
 mv "$installed" /tmp/v9.0.0
@@ -294,6 +304,7 @@ chown mcp-ssh "$STATE/odd.toml"
 sed -i "s|^Environment=.*|Environment=MCP_SSH_CONFIG=$STATE/odd.toml|" "$dropin"
 systemctl daemon-reload
 systemctl start mcp-ssh
+journal_mark
 agent_bash rollback "curl -fsSL $INSTALL_URL | sudo bash -s -- --upgrade --version $OLDEST" >/dev/null
 await_report "mcp-ssh $OLDEST-1 did not come up (its log is further up). mcp-ssh 9.0.0-1 is back and up."
 await_report "mcp-ssh-upgrade.service: Failed with result"
@@ -327,6 +338,7 @@ step "upgrading to the latest release, $latest"
 installer --upgrade --version "$latest" | grep -qF "mcp-ssh $latest-1 is up" || fail "upgrade"
 
 step "upgrading from inside, through the bash tool"
+journal_mark
 out="$(agent_bash upgrade "curl -fsSL $INSTALL_URL | sudo bash -s -- --upgrade")"
 grep -q 'mcp-ssh-upgrade.service' <<<"$out" || fail "the agent was told: $out"
 await_report "mcp-ssh 9.0.0-1 is up (was $latest-1)"
