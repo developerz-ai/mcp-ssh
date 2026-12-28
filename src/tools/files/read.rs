@@ -1,9 +1,12 @@
 //! `read`: a forward, line-cursored page of a regular file, bounded in lines,
 //! bytes, per-line bytes and wall-clock time.
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use super::guards::FileGuards;
+use super::open::open_regular;
 use super::{FileError, FileOutcome, PageEnd, ReadLine, ReadPage, io_err};
 
 /// Most lines one page returns, whatever `limit` asks for. The byte budget below
@@ -25,8 +28,13 @@ const READ_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Read lines `[cursor, cursor+limit)` of `path`, streaming: only the page (plus
 /// the line in flight, capped) is ever held, never the whole file.
-pub async fn read(path: &str, cursor: usize, limit: usize) -> Result<FileOutcome, FileError> {
-    let file = open_regular(path).await?;
+pub async fn read(
+    guards: &FileGuards,
+    path: &str,
+    cursor: usize,
+    limit: usize,
+) -> Result<FileOutcome, FileError> {
+    let (file, _) = open_regular(&guards.live, "read", path, Path::new(path)).await?;
     let limit = limit.clamp(1, MAX_READ_LINES);
     match tokio::time::timeout(READ_DEADLINE, scan(file, cursor, limit)).await {
         Ok(page) => page.map(FileOutcome::Read).map_err(io_err("read", path)),
@@ -35,31 +43,6 @@ pub async fn read(path: &str, cursor: usize, limit: usize) -> Result<FileOutcome
             secs: READ_DEADLINE.as_secs(),
         }),
     }
-}
-
-/// Open `path` and accept it only if the opened handle is a regular file.
-/// `O_NONBLOCK` keeps opening a FIFO from blocking forever, and classifying the
-/// *opened* fd (not a prior stat) leaves no swap-in race. A device or FIFO
-/// never ends (`/dev/zero`) or never starts — refuse both.
-async fn open_regular(path: &str) -> Result<tokio::fs::File, FileError> {
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .await
-        .map_err(io_err("read", path))?;
-    let meta = file.metadata().await.map_err(io_err("read", path))?;
-    if meta.is_dir() {
-        return Err(FileError::IsDirectory {
-            path: path.to_string(),
-        });
-    }
-    if !meta.is_file() {
-        return Err(FileError::NotRegularFile {
-            path: path.to_string(),
-        });
-    }
-    Ok(file)
 }
 
 async fn scan(file: tokio::fs::File, cursor: usize, limit: usize) -> std::io::Result<ReadPage> {

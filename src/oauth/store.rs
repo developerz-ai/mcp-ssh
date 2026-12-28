@@ -9,31 +9,37 @@
 //! redirect URIs it may receive auth codes at, and `/authorize` enforces that
 //! binding, so a restart must not silently invalidate every client's login.
 //!
-//! Every SQL statement for these tables lives here. A database failure is logged
+//! The server's SQL for these tables lives here (the admin CLI only counts rows on
+//! its own, in `src/admin/sessions.rs`). A database failure is logged
 //! here (the rusqlite error only — never a token) and surfaces as a distinct error,
 //! so an outage is a 503 with a journal line, not an "invalid token".
+use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension};
 
 use super::pending::Pending;
-use super::secret::{hash_token, random_token, verify_pkce};
+use super::secret::hash_token;
 use crate::db::{Db, now_unix};
 
 mod clients;
+mod codes;
 mod pair;
 mod presence;
+mod revoke;
 mod sweep;
 
-use pair::{Grant, Rotation, hashes, insert_pair, new_tokens, rotate};
+use codes::Approval;
+use pair::{Rotation, hashes, new_tokens, rotate};
 pub use presence::{AgentActivity, PRESENCE_WINDOW};
-pub use sweep::{revoke_all, sweep_expired_access, sweep_expired_refresh, sweep_stale_clients};
+pub use revoke::{revoke_agent, revoke_all};
+pub use sweep::{sweep_expired_access, sweep_expired_refresh, sweep_stale_clients};
 
 const CODE_TTL: Duration = Duration::from_secs(600);
 /// A consent page left open longer than this must be reloaded.
 const CONSENT_TTL: Duration = Duration::from_secs(600);
-/// Live consent requests / codes held at once. Both are minted by unauthenticated
-/// requests, so memory is bounded; a legitimate login needs one of each.
+/// Live consent requests / codes held at once; past it the oldest goes. Anyone can
+/// open a login page, so memory is bounded; a legitimate login needs one of each.
 const PENDING_CAP: usize = 1024;
 /// Access-token lifetime. Kept short (a day) per the MCP authorization guidance —
 /// a leaked bearer is root here, so it shouldn't outlive a day. The refresh token
@@ -44,7 +50,9 @@ pub const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Absolute lifetime of one login: however often it is refreshed, a client logs in
 /// again after this long.
 pub const FAMILY_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
-/// A registered client with no live token is dropped once it is this old.
+/// A registered client with no live token is dropped once it is this old, counted
+/// from its registration, the last revocation that logged it out, or a login approved
+/// when it was about to be dropped.
 pub const CLIENT_GRACE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The RFC 6749 §5.2 wire error codes the grant paths emit. `Display` renders the
 /// exact wire string.
@@ -54,6 +62,15 @@ pub enum GrantError {
     InvalidGrant,
     #[error("server_error")]
     ServerError,
+}
+
+/// Why an approved request got no code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CodeError {
+    #[error("client is no longer registered")]
+    Unregistered,
+    #[error("token store unavailable")]
+    Unavailable,
 }
 
 /// The token store could not be reached. Already logged where it happened.
@@ -93,7 +110,9 @@ impl std::fmt::Debug for Tokens {
 #[derive(Debug)]
 pub struct Store {
     consents: Pending<ConsentRequest>,
-    codes: Pending<ConsentRequest>,
+    /// Touched only inside a [`Db::call`]. Those run one at a time, so issuing a code,
+    /// redeeming it, and dropping a client to make room for another never interleave.
+    codes: Arc<Pending<Approval>>,
     db: Db,
 }
 
@@ -101,70 +120,9 @@ impl Store {
     pub fn new(db: Db) -> Self {
         Self {
             consents: Pending::new(CONSENT_TTL, PENDING_CAP),
-            codes: Pending::new(CODE_TTL, PENDING_CAP),
+            codes: Arc::new(Pending::new(CODE_TTL, PENDING_CAP)),
             db,
         }
-    }
-
-    /// Park a validated request until the operator logs in; returns the single-use
-    /// nonce the consent form posts back. `None` when too many are pending.
-    pub async fn begin_consent(&self, request: ConsentRequest) -> Option<String> {
-        self.consents.insert(request).await
-    }
-
-    /// The request a consent nonce was issued for — once, and only within its TTL.
-    pub async fn take_consent(&self, nonce: &str) -> Option<ConsentRequest> {
-        self.consents.take(nonce).await
-    }
-
-    /// Issue an authorization code for an approved request. `None` when too many
-    /// codes are outstanding.
-    pub async fn new_code(&self, approved: ConsentRequest) -> Option<String> {
-        self.codes.insert(approved).await
-    }
-
-    /// Exchange a code (with its PKCE verifier) for a new login's token pair. The
-    /// code is bound to its redirect URI and client (RFC 6749 §4.1.3); a token
-    /// request that names a different `client_id` is refused.
-    pub async fn redeem(
-        &self,
-        code: &str,
-        verifier: &str,
-        redirect_uri: &str,
-        client_id: Option<&str>,
-    ) -> Result<Tokens, GrantError> {
-        let grant = self
-            .codes
-            .take(code)
-            .await
-            .ok_or(GrantError::InvalidGrant)?;
-        if grant.redirect_uri != redirect_uri
-            || client_id.is_some_and(|id| id != grant.client_id)
-            || !verify_pkce(&grant.challenge, verifier)
-        {
-            return Err(GrantError::InvalidGrant);
-        }
-        let tokens = new_tokens();
-        let (pair, client) = (hashes(&tokens), grant.client_id);
-        let now = now_unix();
-        self.db
-            .call(move |conn| {
-                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-                let family_id = random_token();
-                let grant = Grant {
-                    client_id: &client,
-                    family_id: &family_id,
-                    family_expires: now.saturating_add(secs(FAMILY_TTL)),
-                };
-                insert_pair(&tx, &pair, &grant, now)?;
-                tx.commit()
-            })
-            .await
-            .map_err(|e| {
-                unavailable("redeem", e);
-                GrantError::ServerError
-            })?;
-        Ok(tokens)
     }
 
     /// Exchange a refresh token for a fresh pair in the same login family, all in

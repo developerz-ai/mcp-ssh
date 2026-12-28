@@ -25,10 +25,11 @@ build/deploy/agent run. Dispatch, don't carry.
 - `bash` — run a shell command on the host (locally, as the service user).
   `cmd`, `cwd?`, `timeout?`, `bg?`, `interactive?`, `title?`.
 - `job` — manage background jobs `bash` created.
-  `action` (`poll`/`list`/`kill`), `id?`, `cursor?`, `limit?`.
+  `action` (`poll`/`list`/`kill`), `id?`, `wait?`, `cursor?`, `limit?`.
 - `file` — file ops on the host, run locally as the service user.
-  `action` (`read`/`write`/`append`/`delete`/`list`/`grep`/`move`),
-  `path?`, `content?`, `pattern?`, `recursive?`, `src?`, `dest?`, `cursor?`, `limit?`.
+  `action` (`read`/`edit`/`write`/`append`/`delete`/`list`/`grep`/`move`),
+  `path?`, `old?`, `new?`, `replace_all?`, `content?`, `pattern?`, `recursive?`, `src?`, `dest?`,
+  `cursor?`, `limit?`.
 
 ## Execution model — fast inline vs. backgrounded
 `bash` returns output **inline** if the command finishes within the inline window (default 2s).
@@ -37,12 +38,13 @@ Slower commands **auto-background** to a job id; page their output with `job`.
 ```
 # fast / reads:    bash  cmd="..."
 # long-running:    bash  bg=true  title="build"  cmd="cd <repo> && ..."   # returns a job id
-#   then poll:     job   action="poll"  id="<job-id>"                      # the LATEST output
+#   then wait:     job   action="poll"  id="<job-id>"  wait=60             # the LATEST output
 #   older output:  job   action="poll"  id="<job-id>"  cursor=<from the footer>
 #   list / kill:   job   action="list"      |     job  action="kill"  id="<job-id>"
 ```
 
-- Anything >2s ⇒ `bg=true`, poll with `job action="poll"`. Never block.
+- Anything >2s ⇒ `bg=true`, then `job action="poll" wait=60`: it answers when the job finishes, or
+  after 60s with the output so far. Don't poll in a tight loop.
 - `poll` is newest-first: with no `cursor` you get the **latest** page (≤200 lines, ≤64 KiB),
   so polling a running job shows what it's doing now. If older output exists the reply ends with
   `[latest N lines shown; earlier output: job(action="poll", id="…", cursor=C)]` — make exactly
@@ -69,7 +71,10 @@ Slower commands **auto-background** to a job id; page their output with `job`.
 - Read paginated: `file action="read" path="..." cursor=0 limit=200` (≤1000 lines, ≤64 KiB a page).
   When more remains the reply ends `[lines A..B of ≥T; next_cursor=B]` — pass `cursor=B` next.
 - Search: `file action="grep" pattern="..." path="..." recursive=true` (a directory needs `recursive=true`).
-- `write` replaces the file atomically (keeps its mode); `append` adds to it.
+- To change part of a file use `edit`: `file action="edit" path="..." old="..." new="..."`. `old` is
+  the exact text, whitespace included, and must occur once: add surrounding lines, or pass
+  `replace_all=true`. An error means nothing was changed.
+- `write` replaces the whole file atomically (keeps its mode); `append` adds to it.
 - `delete` removes a file, a symlink (never what it points to) or an empty dir. A non-empty
   directory needs `recursive=true` — without it nothing is deleted. Only pass it when you mean
   the whole tree.

@@ -5,7 +5,7 @@ use std::{collections::HashMap, os::unix::process::ExitStatusExt, sync::Arc, tim
 
 use tokio::sync::{Mutex, oneshot, watch};
 
-use super::signal::{self, Escalation, Kill, Probe, escalate, probe};
+use super::signal::{self, Escalation, Kill, escalate};
 use super::{Job, JobError, JobId, JobMeta, JobRepo, JobState, ProcessGroupId, store};
 
 /// Most bytes a job's live log may reach. Past it the job's group is killed and it
@@ -31,9 +31,8 @@ pub(super) struct Supervised {
 
 /// Own a launched job to the end: track it, persist its row (reporting the
 /// outcome to `run` through `started`), enforce the live log cap, reap the child,
-/// and record its final state — then keep the cap on whatever the job left
-/// running. Runs as its own task, so it finishes even when the request that
-/// launched it is cancelled.
+/// and record its final state — then watch whatever the job left running. Runs as its
+/// own task, so it finishes even when the request that launched it is cancelled.
 ///
 /// The map insert precedes the row insert: the reaper's reconcile snapshots the
 /// map under its lock before querying `running` rows, so a row this process
@@ -52,13 +51,14 @@ pub(super) async fn supervise(
         log_cap,
         done,
     } = s;
+    let pgid = *job.pgid.lock().await;
     jobs.lock().await.insert(id.clone(), job.clone());
     let inserted = repo
         .insert_running(
             &id,
             &meta,
             crate::db::now_unix(),
-            job.pgid,
+            pgid,
             signal::boot_id(),
             job.interactive,
         )
@@ -67,7 +67,7 @@ pub(super) async fn supervise(
         // A job with no row is invisible to `list`, never evicted, and its finish
         // updates nothing — refuse it rather than run it untracked.
         tracing::warn!(%error, id = %id, "failed to persist job row — stopping the job");
-        match job.pgid {
+        match pgid {
             Some(pgid) => {
                 let _ = escalate(pgid, Kill::Immediate).await;
             }
@@ -85,67 +85,81 @@ pub(super) async fn supervise(
 
     let (exit, capped) = tokio::select! {
         exit = child.wait() => (exit, false),
-        () = enforce_log_cap(&job, log_cap) => (child.wait().await, true),
+        pgid = past_cap(&job, pgid, log_cap) => {
+            // First reason wins: a kill already under way stays the cause.
+            job.kill_reason.lock().await.get_or_insert(LOG_CAP_REASON);
+            // Both at once: the group is gone only once its leader is reaped.
+            let (_, exit) = tokio::join!(kill_over_cap(pgid), child.wait());
+            (exit, true)
+        }
     };
     let kill_reason = *job.kill_reason.lock().await;
     let result = final_state(kill_reason, exit);
-    *job.state.lock().await = result.clone();
+    let left = {
+        let mut state = job.state.lock().await;
+        // The leader is reaped, so with nothing left behind the number is free now.
+        let left = job.leftovers().await;
+        *state = result.clone();
+        left
+    };
     // Wake the inline waiter BEFORE the DB write: a slow DB must never delay the
     // inline window (which would misreport a fast command as backgrounded).
     let _ = done.send(true);
-    repo.finish(&id, &job.log_path, &result).await;
-    // A group already killed for the cap gets no second kill.
-    if !capped {
-        cap_leftovers(&id, &job, log_cap, &repo).await;
+    repo.finish(&id, &job.log_path, &result, left).await;
+    if left.is_some() {
+        // A group already killed for the cap gets no second kill.
+        let cap = (!capped).then_some(log_cap);
+        watch_leftovers(&id, &job, cap, &repo).await;
     }
 }
 
-/// Resolve once the job's live log passes `cap`, after killing its group at once.
+/// Resolve once the job's live log passes `cap`, to the group to kill for it.
 /// Never resolves for a job with no group to kill.
-async fn enforce_log_cap(job: &Job, cap: u64) {
-    let Some(pgid) = job.pgid else {
+async fn past_cap(job: &Job, pgid: Option<ProcessGroupId>, cap: u64) -> ProcessGroupId {
+    let Some(pgid) = pgid else {
         return std::future::pending().await;
     };
     loop {
         tokio::time::sleep(LOG_CAP_EVERY).await;
         if over_cap(job, cap).await {
-            // First reason wins: a kill already under way stays the cause.
-            job.kill_reason.lock().await.get_or_insert(LOG_CAP_REASON);
-            let _ = kill_over_cap(pgid).await;
-            return;
+            return pgid;
         }
     }
 }
 
 /// The leader has exited, but processes it left in its group (`server &`) still
-/// hold the log open — so the cap is kept on them until the group is gone. Past
-/// it they are killed like a running job, and the job is re-recorded `failed`
-/// with the reason: nothing else would say where they went.
+/// hold the log open. Watch them until the group is gone, then drop its id from the
+/// row, as [`Job::leftovers`] has from the job: the number may be reused from then on.
+///
+/// Meanwhile `cap` is kept on them. Past it they are killed like a running job, and
+/// the job is re-recorded `failed` with the reason: nothing else would say where
+/// they went. One attempt: a group `SIGKILL` could not end is not signalled in a
+/// loop.
 ///
 /// This is the supervisor's kill, not the reaper's (which never kills), and it
 /// ends with this process: leftovers that outlive a restart are not watched.
-async fn cap_leftovers(id: &JobId, job: &Job, cap: u64, repo: &JobRepo) {
-    let Some(pgid) = job.pgid else {
-        return;
-    };
-    loop {
-        // The usual case, on the first pass: the job left nothing behind.
-        if matches!(probe(pgid), Probe::Gone) {
-            return;
-        }
-        if over_cap(job, cap).await {
-            break;
+async fn watch_leftovers(id: &JobId, job: &Job, mut cap: Option<u64>, repo: &JobRepo) {
+    while let Some(pgid) = job.leftovers().await {
+        if let Some(limit) = cap
+            && over_cap(job, limit).await
+        {
+            cap = None;
+            if matches!(kill_over_cap(pgid).await, Escalation::Gone) {
+                record_leftovers_killed(id, job, repo).await;
+            }
+            continue;
         }
         tokio::time::sleep(LOG_CAP_EVERY).await;
     }
-    // One attempt: a group `SIGKILL` could not end is not signalled in a loop.
-    if !matches!(kill_over_cap(pgid).await, Escalation::Gone) {
-        return;
+    if let Err(error) = repo.forget_groups(vec![id.clone()]).await {
+        tracing::warn!(%error, id = %id, "failed to forget a finished job's group");
     }
-    let failed = JobState::Failed {
+}
+
+async fn record_leftovers_killed(id: &JobId, job: &Job, repo: &JobRepo) {
+    *job.state.lock().await = JobState::Failed {
         error: LEFTOVERS_LOG_CAP_REASON.to_string(),
     };
-    *job.state.lock().await = failed;
     if let Err(error) = repo
         .mark_leftovers_killed(id, LEFTOVERS_LOG_CAP_REASON)
         .await

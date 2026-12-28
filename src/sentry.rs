@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use regex::{Captures, Regex};
-use sentry::protocol::{Context, Event};
+use sentry::protocol::{Context, Event, Mechanism};
 use sentry::types::Dsn;
 use sentry::{BeforeCallback, ClientOptions};
 use serde_json::Value;
@@ -129,14 +129,20 @@ fn scrub_value(value: Value, scrubbers: &Scrubbers) -> Value {
 }
 
 /// Redact the human-readable + JSON fields of an outbound event in place, and drop
-/// the fields that only ever identify the host or a client (request, user,
-/// hostname, template, non-system contexts). Fail closed: anything not known to be
-/// harmless is removed rather than scrubbed.
+/// the fields that identify the host or a client (request, user, hostname) or that
+/// nothing here sets (culprit, threads, source lines, …). Fail closed: anything not
+/// known to be harmless is removed rather than scrubbed.
 fn scrub_event(event: &mut Event<'_>, scrubbers: &Scrubbers) {
     event.request = None;
     event.user = None;
     event.server_name = None;
     event.template = None;
+    event.culprit = None;
+    event.transaction = None;
+    event.logger = None;
+    event.fingerprint = Event::default().fingerprint;
+    event.modules.clear();
+    event.threads.values.clear();
     event
         .contexts
         .retain(|_, c| matches!(c, Context::Os(_) | Context::Runtime(_) | Context::Device(_)));
@@ -161,17 +167,13 @@ fn scrub_event(event: &mut Event<'_>, scrubbers: &Scrubbers) {
         .values
         .iter_mut()
         .flat_map(|ex| ex.stacktrace.as_mut())
-        .chain(event.stacktrace.as_mut())
-        .chain(
-            event
-                .threads
-                .values
-                .iter_mut()
-                .flat_map(|t| t.stacktrace.as_mut()),
-        );
+        .chain(event.stacktrace.as_mut());
     for trace in traces {
         for frame in trace.frames.iter_mut() {
             frame.vars.clear();
+            frame.pre_context.clear();
+            frame.context_line = None;
+            frame.post_context.clear();
         }
     }
 
@@ -180,9 +182,17 @@ fn scrub_event(event: &mut Event<'_>, scrubbers: &Scrubbers) {
     for ex in event.exception.values.iter_mut() {
         ex.ty = scrubbers.scrub(&ex.ty);
         ex.value = ex.value.take().map(|v| scrubbers.scrub(&v));
+        ex.module = None;
+        ex.raw_stacktrace = None;
+        ex.mechanism = ex.mechanism.take().map(|m| Mechanism {
+            ty: m.ty,
+            handled: m.handled,
+            ..Default::default()
+        });
     }
 
     for crumb in event.breadcrumbs.values.iter_mut() {
+        crumb.category = None;
         crumb.message = crumb.message.take().map(|m| scrubbers.scrub(&m));
         for (k, v) in crumb.data.iter_mut() {
             *v = if is_secret_key(k) {
@@ -271,12 +281,14 @@ const URL_CREDS: &str = r#"(?i)([a-z][a-z0-9+.-]*://)([^\s/@:]*):([^\s]+)(@)"#;
 // value (capture 2) is dropped. Structured JSON keys are handled separately by
 // `scrub_value`; this covers free text in messages/exceptions/breadcrumbs. The value
 // group spans to end of line so multi-word secrets like `Authorization: Bearer <tok>`
-// redact in full — bias toward over-redaction rather than leak a trailing token.
-const SECRET_KV: &str =
-    r#"(?i)((?:authorization|cookie|password|passwd|secret|token|dsn|pwd|pass)\s*[:=]\s*)(.+)"#;
+// redact in full — bias toward over-redaction rather than leak a trailing token. The
+// key may be quoted (JSON or a `Debug`-printed map inside the text, quotes escaped or
+// not), and `Bearer <tok>` needs no key at all.
+const SECRET_KV: &str = r#"(?i)((?:authorization|cookie|password|passwd|secret|token|dsn|pwd|pass)[\\"']*\s*[:=]\s*|bearer\s+)(.+)"#;
 // PEM private-key blocks, dotall so `.` spans newlines. Covers RSA/EC/OPENSSH/PRIVATE.
+// One cut off before its END line is redacted to the end of the text.
 const PEM_BLOCK: &str =
-    r#"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#;
+    r#"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)"#;
 
 #[cfg(test)]
 mod tests;

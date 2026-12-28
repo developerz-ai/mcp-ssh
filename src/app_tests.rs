@@ -24,10 +24,13 @@ fn test_app() -> Router {
 }
 
 fn test_app_with(public_url: Option<&str>) -> Router {
-    let dir = tempfile::tempdir().unwrap().keep();
     // One in-memory DB shared by the job store and the OAuth store, mirroring prod
     // where both back onto the single SQLite database.
-    let database = crate::db::Db::memory();
+    test_app_on(crate::db::Db::memory(), public_url)
+}
+
+fn test_app_on(database: Db, public_url: Option<&str>) -> Router {
+    let dir = tempfile::tempdir().unwrap().keep();
     let jobs = JobStore::new(
         dir,
         std::time::Duration::from_secs(2),
@@ -40,13 +43,14 @@ fn test_app_with(public_url: Option<&str>) -> Router {
             user: "admin".into(),
             pass: crate::config::Password::new("secret"),
         },
-        store: Arc::new(oauth::Store::new(database)),
+        store: Arc::new(oauth::Store::new(database.clone())),
         public_url: public_url.map(Into::into),
         revalidate_every: crate::auth::STREAM_REVALIDATE,
     };
     build(
         state,
         jobs,
+        database,
         vec!["localhost".into(), "127.0.0.1".into()],
         tokio_util::sync::CancellationToken::new(),
     )
@@ -63,7 +67,7 @@ async fn test_app_with_token() -> (Router, String) {
         database.clone(),
     )
     .unwrap();
-    let oauth_store = Arc::new(oauth::Store::new(database));
+    let oauth_store = Arc::new(oauth::Store::new(database.clone()));
     let token = "test-bearer-token".to_string();
     oauth_store.insert_token(&token).await;
     let state = oauth::AuthState {
@@ -78,6 +82,7 @@ async fn test_app_with_token() -> (Router, String) {
     let app = build(
         state,
         jobs,
+        database,
         vec!["localhost".into(), "127.0.0.1".into()],
         tokio_util::sync::CancellationToken::new(),
     );
@@ -101,6 +106,87 @@ async fn healthz_returns_200_without_auth() {
         .await
         .unwrap();
     assert_eq!(&bytes[..], b"ok");
+}
+
+async fn probe_health(app: Router) -> (StatusCode, String) {
+    let req = Request::builder().uri("/healthz").body(Body::empty());
+    let res = app.oneshot(req.unwrap()).await.unwrap();
+    let status = res.status();
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// The reply is public, so it says "unavailable" and nothing about why.
+#[tokio::test]
+async fn healthz_is_503_when_the_database_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("health.db");
+    let database = Db::open(&path).unwrap();
+    // Out of WAL mode the next read goes to the file, not to a cached page.
+    database
+        .call(|c| c.pragma_update(None, "journal_mode", "DELETE"))
+        .await
+        .unwrap();
+    let app = test_app_on(database, None);
+    assert_eq!(probe_health(app.clone()).await.0, StatusCode::OK);
+
+    std::fs::write(&path, "not a database. ".repeat(4096)).unwrap();
+    assert_eq!(
+        probe_health(app).await,
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into())
+    );
+}
+
+/// Neither may a wedged database hang a probe, nor may probes pile up behind it:
+/// `/healthz` is public, and the blocking pool they would fill serves every request.
+#[test]
+fn healthz_on_a_wedged_database_answers_in_time_and_holds_one_thread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        // One for the wedged call, one for the probes' read, one to spare.
+        .max_blocking_threads(3)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The handler alone: a job store's reaper would use the pool as well.
+        let health = Health {
+            database: Db::memory(),
+            turn: Arc::default(),
+        };
+        let probe = || healthz(State(health.clone()));
+
+        let database = health.database.clone();
+        let (release, wedged) = std::sync::mpsc::channel::<()>();
+        let (holding, held) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            database
+                .call(move |_| {
+                    let _ = holding.send(());
+                    let _ = wedged.recv();
+                    Ok(())
+                })
+                .await
+        });
+        held.await.unwrap();
+
+        let probes: Vec<_> = (0..5).map(|_| tokio::spawn(probe())).collect();
+        tokio::task::yield_now().await;
+        // A running blocking call stops the paused clock from advancing by itself.
+        tokio::time::advance(HEALTH_DEADLINE + Duration::from_millis(1)).await;
+        for probe in probes {
+            assert_eq!(probe.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let (ran, spare) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || ran.send(()));
+        let spare = spare.recv_timeout(Duration::from_secs(5));
+        assert!(spare.is_ok(), "the probes filled the blocking pool");
+
+        drop(release);
+        assert_eq!(probe().await, (StatusCode::OK, "ok"), "recovers");
+    });
 }
 
 /// `/healthz` being public must not weaken `/mcp`'s auth guard.
@@ -287,6 +373,7 @@ async fn mcp_with_an_unavailable_token_store_is_503() {
     let app = build(
         state,
         jobs,
+        database.clone(),
         vec!["localhost".into()],
         tokio_util::sync::CancellationToken::new(),
     );
@@ -336,6 +423,7 @@ async fn revalidating_app() -> (Router, String, crate::db::Db) {
     let app = build(
         state,
         jobs,
+        database.clone(),
         vec!["localhost".into()],
         tokio_util::sync::CancellationToken::new(),
     );

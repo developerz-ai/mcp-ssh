@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Smoke-test a running mcp-ssh: /healthz, OAuth login (bin/mcp-token), MCP
-# initialize, an inline `bash`, and `job kill` of a backgrounded job. Gates
-# publishing the Docker image and the .deb in CI.
+# initialize, an inline `bash`, `job kill` of a backgrounded job, and that no
+# tool can read the operator's password. Gates publishing the Docker image and
+# the .deb in CI. Start the server with the password in its environment, or the
+# last check proves nothing.
 #
 #   MCP_SSH_USER=… MCP_SSH_PASS=… .github/scripts/smoke.sh http://127.0.0.1:1337
 set -euo pipefail
@@ -50,5 +52,18 @@ id="$(grep -oE 'smoke-[0-9]{2}-[0-9]{2}-[0-9]{2}[0-9a-z-]*' <<<"$out" | head -n1
 
 out="$(call 4 job "{\"action\":\"kill\",\"id\":\"$id\"}")"
 grep -q '"isError":false' <<<"$out" || fail "job kill: $out"
+
+# A revoked agent that knows the password just logs in again. The replies stay out
+# of the failure message: they hold it.
+no_password() { # where from, pattern that shows the check ran, reply
+  grep -qE "$2" <<<"$3" || fail "$1: the check did not run"
+  # Not grep: its arguments are in /proc for everyone to read.
+  [[ "$3" != *"$MCP_SSH_PASS"* ]] || fail "$1 gives the agent the operator's password"
+}
+no_password "a command's environment" 'PATH=' "$(call 5 bash '{"cmd":"env"}')"
+no_password "the server's own /proc/self/environ" '"isError":false|Permission denied' \
+  "$(call 6 file '{"action":"read","path":"/proc/self/environ"}')"
+no_password "another process's /proc/<pid>/environ" 'PATH=' \
+  "$(call 7 bash '{"cmd":"cat /proc/[0-9]*/environ 2>/dev/null | tr \"\\0\" \"\\n\""}')"
 
 echo "smoke: ok"

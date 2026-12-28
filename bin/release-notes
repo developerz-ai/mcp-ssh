@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Print docs/changelog/X.Y.Z.md as the body of its GitHub release; fail if there is no such page.
+#
+#   bin/release-notes 2.2.0
+#   bin/release-notes unreleased    # what the next one says so far
+#
+# A release page reads Markdown differently from a file in the repository: every line break shows,
+# and a relative link resolves under /releases/. So wrapped lines are joined, and links point at
+# the tag's own files.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+[ $# -eq 1 ] || { echo "usage: bin/release-notes X.Y.Z" >&2; exit 1; }
+page="docs/changelog/$1.md"
+ref="v$1"
+[ "$1" != unreleased ] || ref=main
+if ! grep -qs '[^[:space:]]' "$page"; then
+  echo "release-notes: $page is missing or empty" >&2
+  exit 1
+fi
+
+REF="$ref" perl -e '
+  use strict;
+  use warnings;
+
+  sub absolute {
+    my ($link, $dir) = (shift, "docs/changelog/");
+    $dir =~ s{[^/]+/$}{} while $link =~ s{^\.\./}{};
+    return "https://github.com/developerz-ai/mcp-ssh/blob/$ENV{REF}/$dir$link";
+  }
+
+  # What starts a line of its own: a blank, a list item, a heading, a table row, a quote, a rule.
+  my $block = qr/^\s*(?:$|[-*+]\s|\d+[.)]\s|#+\s|\||>|---)/;
+  my ($fenced, $text) = (0, 0);
+  while (my $line = <>) {
+    chomp $line;
+    my $fence = $line =~ /^\s*(?:```|~~~)/;
+    $fenced = !$fenced if $fence;
+    my $verbatim = $fence || $fenced;
+    $line =~ s{\]\(\K(?![a-z][a-z0-9+.-]*:|[#/])([^)\s]+)}{absolute($1)}gie unless $verbatim;
+    my $wrapped = $text && !$verbatim && $line !~ $block;
+    $line =~ s/^\s+// if $wrapped;
+    print $wrapped ? " " : "\n" if $. > 1;
+    print $line;
+    # Only a paragraph or a list item goes on in the next line.
+    $text = !$verbatim && $line !~ /^\s*(?:$|#+\s|\||>|---)/;
+  }
+  print "\n";
+' "$page"

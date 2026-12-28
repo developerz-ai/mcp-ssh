@@ -3,128 +3,37 @@ description: Prove a change in developerz-ai/mcp-ssh before opening a pull reque
 applies: [rust]
 ---
 
-# Verify a change in developerz-ai/mcp-ssh
+# Verify a change
 
-> House skill — established by the developerz.ai maintainer agent for the maintainers of this repository from this repo’s own
-> detected commands. Correct it in place; setup never overwrites a skill that exists.
+| Step | Command | What it does |
+|------|---------|--------------|
+| install | `bin/setup` | seeds `.env` from `.env.example` when absent (never overwrites it), then `cargo build --locked`. Run it again after a dependency change |
+| run | `bin/dev` | loads `.env`, state in `.local/`, rebuilds on change when `cargo-watch` is installed. Stays in the foreground: start it in the background |
+| prove | `bin/check` | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (unit and e2e) |
+| e2e | `bin/e2e` | only the end-to-end suite: boots the real binary per test and drives it over HTTP |
+| stop | `bin/stop` | stops only the server `bin/dev` started. On developerz.ai runs the platform calls it: do not stop the stack yourself |
 
-## The one gate
+1. Write the test that fails first, then the fix. A green run that never went red proves nothing.
+2. Run the narrow test while you work (`cargo test --locked <module>::`), then `bin/check` once, its output saved to a file you can search.
+3. When behaviour changed, exercise it on the running server (`mcp-token` skill for a bearer) and read the body: a 200 is not an answer.
+4. Red is not a pull request. Fix the cause; never silence the gate. CI also runs `cargo audit`, shellcheck, and the image and `.deb` builds, so a local pass does not prove those.
 
-`bin/check` is the local gate, run on demand: there are no git hooks. CI independently runs
-the same three Rust checks, plus audit, shellcheck and packaging checks. Local
-success proves this gate's coverage, not every CI job or environment.
+## Exit codes of `bin/check`
 
-| Step | Command | What it is |
-|------|---------|------------|
-| install | `bin/setup` | cd to the repo root, require cargo, seed .env from .env.example only when .env is absent (chmod 600, never overwrite real credentials), then `cargo build --locked` |
-| run | `bin/dev` | loads `.env`, writes `.local/dev.pid`, then `cargo watch -x 'run -- serve'` (or `exec cargo run -- serve`) — state under `.local/` per `.env.example`; on developerz.ai runs, start it with code_bash_background when you need a running stack |
-| prove | `bin/check` | `cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked` (unit + the `tests/e2e` suite) |
-| e2e | `bin/e2e` | just the end-to-end suite: boots the real binary per test and drives it over HTTP |
-| stop | `bin/stop` | stops only the server `bin/dev` started (pid in `.local/dev.pid`) — on developerz.ai runs, the platform runs this when your session ends — do not stop the stack yourself |
+The coding box reads them to tell a red change from a gate that could not run.
 
-## Rules
+| Exit | Means | Do |
+|------|-------|----|
+| 0 | every check passed, private-word coverage included | open the pull request |
+| 79 | every check passed, but `PUBLIC_TREE_PRIVATE_WORDS` was not supplied; CI checks those words. The normal result on a developer's machine | open the pull request |
+| 75 | refused before grading: cargo, rustc, rustfmt or clippy cannot run, or `PUBLIC_TREE_PRIVATE_WORDS_REQUIRED=1` with no words | fix the environment, not the change |
+| 1, or any other | fmt, clippy or a test failed | fix the change |
 
-- Run every command from the repo root — the scripts `cd` there themselves.
-- `bin/check` red is not a pull request. Fix the cause, never silence the gate.
+## If you change `bin/check`
 
-## Exit codes `bin/check` must use
+`tests/dev_scripts.rs` pins this contract:
 
-A coding box runs this gate before it commits, and it has to tell a FAILING change
-from a gate it could not run — otherwise correct work is thrown away as if it were
-red. Exit 1 cannot carry that difference, so two codes are reserved:
-
-| Exit | Means | What the platform does |
-|------|-------|------------------------|
-| 0 | the change passes | commit it |
-| 75 | a resource the gate NEEDS is unreachable (a database, a service, a credential) — it refused to grade | refuse the commit, and blame the environment, never the change |
-| 79 | every check the gate ran PASSED, but it cannot grade the whole change here (a scoped gate meeting a change whose dependents are the whole suite) | commit it and open the pull request; CI grades the rest |
-| any other non-zero | the gate ran and the change is red | refuse the commit, and blame the change |
-
-- Guard preconditions FIRST and `exit 75` when one is unmet. `exit 1` there tells the
-  platform your change is broken when it is your environment that is.
-- `exit 79` only when every check you ran passed. Anything failed is `exit 1`;
-  a deferral never hides a red.
-- Changed a dependency? Re-run `bin/setup` before `bin/check`, or you are proving a stale tree.
-- Add the test that fails first, then the fix — a green run that never went red proves nothing.
-
-## Concrete preflight and coverage
-
-The exit contract above is authoritative. Keep exactly three grading commands:
-`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
-`cargo test --locked`. Do not add audit or shellcheck to manufacture partial coverage.
-
-- Before any grading command, require usable Cargo, rustc, rustfmt and Clippy for
-  the selected toolchain. A successful `command -v` alone is insufficient:
-  rustup proxies can exist while the selected toolchain or component is absent.
-  Probe usability without grading the source; an unmet prerequisite yields 75.
-- Treat `PUBLIC_TREE_PRIVATE_WORDS` as comma- or newline-separated entries,
-  trimmed with empty entries dropped, matching `tests/public_tree.rs`.
-  Unset, blank and delimiter-only input all mean no private-word coverage.
-  When `PUBLIC_TREE_PRIVATE_WORDS_REQUIRED=1`, this is a prerequisite refusal
-  (75), before grading. Never print the input or matched private values.
-- When that coverage is optional and absent, run all three grading commands.
-  Return 79 only if all three pass. Other public-tree rules still run; do not
-  weaken or bypass the public-tree test's own required-input enforcement.
-- Normalize every executed grading failure to 1, including a child's 75 or 79.
-  Optional coverage cannot hide a failure. Conversely, missing prerequisites
-  take precedence over a latent source failure: no grading command runs then.
-- Return 0 only after all three checks pass with private-word coverage supplied.
-  A caller may accept 0 and 79, but must preserve refusal and failure statuses.
-
-## Status mapping in the current gate
-
-The exit table above is the contract source; this section maps it onto what
-`bin/check` ships today.
-
-| Condition | `bin/check` today |
-|-----------|-------------------|
-| Usable prerequisites, supplied coverage, all checks pass | 0 |
-| Cargo or rustc missing | 75 before grading |
-| Proxy present, selected toolchain or component unusable | 75 before grading |
-| Required private-word input empty, blank or delimiter-only | 75 before grading |
-| Optional private-word input empty, checks pass | 79 |
-| Executed fmt, clippy or test fails | 1, even for a child's 75 or 79 |
-| Missing prerequisite plus latent check failure | 75, no grading command runs |
-| Optional coverage absent plus executed failure | 1, never 79 |
-
-What pins each row:
-
-- **Prerequisites** (`bin/check:7-16`): one `require_tool` probe runs
-  `cargo --version`, `rustc --version`, `cargo fmt --version` and
-  `cargo clippy --version` before any grading command, and exits 75 on the
-  first that fails. A `command -v` hit is not enough: a rustup proxy on PATH
-  proves a proxy exists, not that the selected toolchain or component runs.
-- **Private-word coverage** (`bin/check:18-49`): commas and Rust
-  `str::trim`'s Unicode White_Space set are stripped from
-  `PUBLIC_TREE_PRIVATE_WORDS`, matching `tests/public_tree.rs:109-127`, so
-  unset, blank, delimiter-only and whitespace-only input all mean no coverage.
-  The reduction set is built from raw octal bytes one whole character at a
-  time, not a bracket class or `$'\u00a0'`: both of those are locale-dependent,
-  so where the locale is not UTF-8 the value never reduced to empty and a run
-  without coverage graded as a full pass. With
-  `PUBLIC_TREE_PRIVATE_WORDS_REQUIRED=1` an empty reduction is a 75 before
-  grading; otherwise the run is marked partial.
-- **Grading** (`bin/check:51-53`): exactly the three commands named above, and
-  every executed failure is normalized to 1 (`|| exit 1`).
-- **Deferral** (`bin/check:55-58`): 79 is reachable only after all three pass
-  with the run marked partial, and never on a failure.
-- **Regression coverage** (`tests/dev_scripts.rs`):
-  `check_refuses_missing_tools_and_unusable_selected_proxies_before_grading` fakes
-  each probe and asserts 75 with no grading command run,
-  `check_private_word_coverage_controls_only_success_status` the coverage/required
-  mapping, `check_normalizes_every_executed_failure_even_with_deferred_coverage`
-  the normalization.
-
-### The `command -v` finding (PR #83)
-
-PR #83 is closed and unmerged; leave it and its branch untouched. Its
-`bin/check` guarded with `command -v`, which leaves the missing-component
-case open: installed proxies do not prove usable tools, so a present rustc,
-rustfmt or Clippy component that cannot run used to surface as a child
-failure instead of a refusal. The current gate answers that finding by running
-each tool (`bin/check:7-16`), and `tests/dev_scripts.rs` keeps the
-answer honest: with every probe faked to fail, the gate exits 75 and invokes
-no grading command.
-
-`docs/changelog/unreleased.md` carries the user-visible entry for this
-gate behaviour.
+- Preconditions come first and exit 75, with no grading command run. Probe a tool by running it: a rustup proxy on `PATH` does not prove that the selected toolchain or component works.
+- Exactly the three grading commands above; audit and shellcheck stay in CI.
+- Every failure of a grading command becomes 1, even a child's own 75 or 79. A deferral never hides a red.
+- Words are split and trimmed as `tests/public_tree.rs` does it, so a blank or delimiter-only value counts as none. Never print the value or a match.

@@ -22,6 +22,11 @@ const FAIL_IF_RUNNING: &str = "UPDATE jobs SET status = ?1, error = ?2, \
                                WHERE id = ?4 AND (status = ?5 \
                                OR (status = ?1 AND error LIKE 'killed by signal %'))";
 
+/// Drop a finished job's group id from its row once the group was seen gone. The
+/// kernel may give the number to another group from then on, so a later kill must
+/// not find it here.
+const FORGET_GROUP: &str = "UPDATE jobs SET pgid = NULL WHERE id = ?1";
+
 /// How the engine words a death by signal it didn't cause (see
 /// [`FAIL_IF_RUNNING`], which recognises it).
 pub(in crate::jobs) fn signal_death(signal: i32) -> String {
@@ -104,7 +109,8 @@ impl JobRepo {
     /// one transaction: all or none, and one short hold of the connection instead
     /// of a commit per row. One statement per id — a long backlog would otherwise
     /// run into SQLite's bound-parameter cap — and each names its id explicitly,
-    /// so a job started meanwhile is never caught.
+    /// so a job started meanwhile is never caught. Every caller saw the groups
+    /// gone, so whatever the row reads they are forgotten ([`FORGET_GROUP`]).
     async fn fail_running(&self, ids: Vec<JobId>, reason: &'static str) -> rusqlite::Result<()> {
         self.db
             .call(move |conn| {
@@ -121,6 +127,20 @@ impl JobRepo {
                             JobStatus::Running.as_str()
                         ],
                     )?;
+                    tx.execute(FORGET_GROUP, [id.as_ref()])?;
+                }
+                tx.commit()
+            })
+            .await
+    }
+
+    /// Finished jobs whose groups were seen gone: see [`FORGET_GROUP`].
+    pub(in crate::jobs) async fn forget_groups(&self, ids: Vec<JobId>) -> rusqlite::Result<()> {
+        self.db
+            .call(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                for id in &ids {
+                    tx.execute(FORGET_GROUP, [id.as_ref()])?;
                 }
                 tx.commit()
             })

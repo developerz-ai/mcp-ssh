@@ -1,5 +1,6 @@
 use super::*;
 use crate::jobs::KillOutcome;
+use args::FileAction;
 use rmcp::model::NumberOrString;
 
 /// A doc'd unit enum makes schemars emit `oneOf` of `{const, description}`,
@@ -99,6 +100,9 @@ fn file_args(action: FileAction) -> FileArgs {
     FileArgs {
         action,
         path: None,
+        old: None,
+        new: None,
+        replace_all: None,
         content: None,
         pattern: None,
         recursive: None,
@@ -205,6 +209,10 @@ async fn file_dispatch_rejects_missing_arguments() {
     for (args, want) in [
         (file_args(FileAction::Read), "read requires `path`"),
         (
+            file_args(FileAction::Edit),
+            "edit requires `path`, a non-empty `old`, and `new`",
+        ),
+        (
             file_args(FileAction::Write),
             "write requires `path` and `content`",
         ),
@@ -236,7 +244,26 @@ async fn file_dispatch_rejects_missing_arguments() {
 
     // An empty string is as missing as an absent key — it never reaches `files`.
     let empty = || Some(String::new());
+    let edit = |old: &str, new: Option<&str>| FileArgs {
+        path: Some("/tmp/x".into()),
+        old: Some(old.into()),
+        new: new.map(str::to_string),
+        ..file_args(FileAction::Edit)
+    };
     for (args, want) in [
+        (
+            edit("", Some("b")),
+            "edit requires `path`, a non-empty `old`, and `new`",
+        ),
+        // Unlike an empty `new`, which deletes, a forgotten one is not guessed.
+        (
+            edit("a", None),
+            "edit requires `path`, a non-empty `old`, and `new`",
+        ),
+        (
+            edit("a", Some("a")),
+            "`old` and `new` are the same — there is nothing to change",
+        ),
         (
             FileArgs {
                 path: empty(),
@@ -271,6 +298,56 @@ async fn file_dispatch_rejects_missing_arguments() {
             .unwrap();
         assert_eq!(result_text(&r), (want.to_string(), true));
     }
+}
+
+/// `edit` reports what it replaced, and each refusal names the way out.
+#[tokio::test]
+async fn file_edit_reads_as_what_it_did_or_what_to_do_instead() {
+    let tools = tools();
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("app.conf");
+    let path = conf.to_str().unwrap();
+    std::fs::write(&conf, "a=1\nb=1\n").unwrap();
+    let call = async |old: &str, new: &str, replace_all| {
+        let args = FileArgs {
+            path: Some(path.into()),
+            old: Some(old.into()),
+            new: Some(new.into()),
+            replace_all,
+            ..file_args(FileAction::Edit)
+        };
+        let id = RequestId(NumberOrString::Number(1));
+        let r = tools
+            .file(Parameters(args), id, Extensions::default())
+            .await;
+        result_text(&r.unwrap())
+    };
+
+    let (out, is_err) = call("=1", "=2", None).await;
+    assert!(
+        is_err
+            && out.contains("2 times")
+            && out.contains("surrounding")
+            && out.contains("replace_all=true"),
+        "{out}"
+    );
+    let done = |text: String| (text, false);
+    assert_eq!(
+        call("a=1", "a=2", None).await,
+        done(format!("replaced 1 occurrence in {path}"))
+    );
+    assert_eq!(
+        call("\n", "\r\n", Some(true)).await,
+        done(format!("replaced 2 occurrences in {path}"))
+    );
+    let (out, is_err) = call("a=2\nb=1", "x", None).await;
+    assert!(
+        is_err && out.contains("not found") && out.contains("CRLF"),
+        "{out}"
+    );
+    let (out, is_err) = call("c=3", "x", None).await;
+    assert!(is_err && out.contains("match the file exactly"), "{out}");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "a=2\r\nb=1\r\n");
 }
 
 /// F2: deleting a populated directory without the opt-in is refused, names
@@ -354,6 +431,22 @@ async fn file_dispatch_logs_action_and_outcome_not_path_or_content() {
     );
 }
 
+/// F14 holds for a call the adapter itself refuses, as it does for `bash`/`job`.
+#[tokio::test]
+async fn file_dispatch_logs_an_outcome_for_a_missing_argument() {
+    let logs = crate::log_capture_tests::capture();
+    tools()
+        .file(
+            Parameters(file_args(FileAction::Read)),
+            RequestId(NumberOrString::Number(3)),
+            Extensions::default(),
+        )
+        .await
+        .unwrap();
+    let out = logs.text();
+    assert!(out.contains("outcome=\"error\""), "{out}");
+}
+
 fn bash_args(cmd: &str) -> BashArgs {
     BashArgs {
         cmd: cmd.into(),
@@ -371,6 +464,7 @@ fn job_args(action: JobAction, id: Option<&str>) -> JobArgs {
         id: id.map(str::to_string),
         cursor: None,
         limit: None,
+        wait: None,
     }
 }
 
@@ -519,6 +613,59 @@ async fn job_kill_wording_per_outcome() {
     );
 }
 
+/// `wait` holds the poll until the job is done and answers with its result; a job
+/// that outlasts it is reported as it stands, and an unknown id at once.
+#[tokio::test]
+async fn job_poll_waits_for_the_job_to_finish() {
+    let tools = tools();
+    let start = async |cmd: &str, title: &str| {
+        let args = BashArgs {
+            bg: Some(true),
+            title: Some(title.into()),
+            ..bash_args(cmd)
+        };
+        let (out, _) = call_bash(&tools, args).await;
+        assert!(out.contains("wait=60"), "the reply offers it: {out}");
+        out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let poll = async |id: &str, wait| {
+        let args = JobArgs {
+            wait: Some(wait),
+            ..job_args(JobAction::Poll, Some(id))
+        };
+        let began = std::time::Instant::now();
+        (call_job(&tools, args).await, began.elapsed().as_millis())
+    };
+
+    let quick = start("sleep 0.5; echo finished", "quick").await;
+    // Far past the clamp: it must neither overflow nor be waited out.
+    let ((out, is_err), took) = poll(&quick, u64::MAX).await;
+    assert!(
+        !is_err && out.contains("exited") && out.contains("finished"),
+        "{out}"
+    );
+    assert!(
+        took < 10_000,
+        "returned {took} ms after a 0.5 s job started"
+    );
+
+    let slow = start("echo so-far; sleep 300", "slow").await;
+    let ((out, is_err), took) = poll(&slow, 1).await;
+    assert!(
+        !is_err && out.contains("running") && out.contains("so-far"),
+        "{out}"
+    );
+    assert!((1000..10_000).contains(&took), "waited {took} ms of 1 s");
+    call_job(&tools, job_args(JobAction::Kill, Some(&slow))).await;
+
+    let ((out, is_err), took) = poll("nope", 600).await;
+    assert!(is_err && out == "no such job: nope", "{out}");
+    assert!(
+        took < 5000,
+        "an unknown id is not worth waiting for: {took} ms"
+    );
+}
+
 /// B6: `list` is a bounded page, newest first, with the cursor to the next.
 #[tokio::test]
 async fn job_list_is_a_bounded_page_with_a_cursor() {
@@ -530,12 +677,15 @@ async fn job_list_is_a_bounded_page_with_a_cursor() {
         db.clone(),
     )
     .unwrap();
-    let tools = Tools::new(store, Arc::new(Store::new(crate::db::Db::memory())));
+    let agents = Arc::new(Store::new(crate::db::Db::memory()));
+    let tools = Tools::new(store, agents, FileGuards::default());
     db.call(|c| {
         let tx = c.unchecked_transaction()?;
         for i in 0..5000 {
+            // Recent: the store's startup reaper pass runs meanwhile and drops old rows.
             tx.execute(
-                "INSERT INTO jobs (id, status, code, started_unix) VALUES (?1, 'exited', 0, ?2)",
+                "INSERT INTO jobs (id, status, code, started_unix) \
+                 VALUES (?1, 'exited', 0, unixepoch() + ?2)",
                 rusqlite::params![format!("job-{i:05}"), i],
             )?;
         }
@@ -585,7 +735,8 @@ fn tools() -> Tools {
         crate::db::Db::memory(),
     )
     .unwrap();
-    Tools::new(store, Arc::new(Store::new(crate::db::Db::memory())))
+    let agents = Arc::new(Store::new(crate::db::Db::memory()));
+    Tools::new(store, agents, FileGuards::default())
 }
 
 /// Every tool dispatch emits an event inside a span carrying `tool` +
@@ -801,6 +952,41 @@ fn advertised_input_schemas_are_the_arg_structs() {
             "{name} must stay deny_unknown_fields"
         );
     }
+}
+
+/// Clients show and gate tools by these: every tool can destroy something, so none
+/// may claim to be read-only; only `bash` reaches past the host.
+#[test]
+fn annotations_are_honest_about_each_tool() {
+    let router = Tools::tool_router();
+    let hints = |name: &str| {
+        let hints = router.get(name).unwrap().annotations.clone().unwrap();
+        assert!(hints.title.is_some_and(|t| !t.is_empty()), "{name} title");
+        assert_eq!(hints.read_only_hint, Some(false), "{name}");
+        assert_eq!(hints.destructive_hint, Some(true), "{name}");
+        (hints.idempotent_hint, hints.open_world_hint)
+    };
+    assert_eq!(hints("bash"), (Some(false), Some(true)));
+    assert_eq!(hints("job"), (Some(true), Some(false)));
+    assert_eq!(hints("file"), (Some(false), Some(false)));
+}
+
+/// `initialize` names this server and its version, not rmcp's.
+#[tokio::test]
+async fn server_info_is_ours() {
+    let info = tools().get_info().server_info;
+    assert_eq!(info.name, "mcp-ssh");
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert!(info.title.is_some());
+}
+
+/// Every session reads the whole surface, so its size is a cost paid each time:
+/// growing past this should be a decision, not a drift. (2.2.0, without `edit`,
+/// `wait` and the annotations, took 5148 bytes.)
+#[test]
+fn the_advertised_surface_stays_within_its_budget() {
+    let tools = serde_json::to_string(&Tools::tool_router().list_all()).unwrap();
+    assert!(tools.len() <= 5300, "{} bytes", tools.len());
 }
 
 // ---- agents: presence, `by`, owner notes ----

@@ -10,6 +10,47 @@ fn store(inline: Duration) -> JobStore {
     JobStore::new(dir, inline, Shell::sh(), Db::memory()).unwrap()
 }
 
+/// A store no reaper runs over, for a test that plants or holds back what a pass
+/// would tidy up (its first one starts with the store, at no set moment).
+fn store_without_reaper() -> JobStore {
+    JobStore {
+        dir: tempfile::tempdir().unwrap().keep(),
+        inline_timeout: Duration::from_secs(5),
+        interactive_shell: Shell::sh(),
+        log_cap: supervise::LOG_CAP,
+        seq: Arc::new(AtomicU64::new(1)),
+        jobs: Arc::default(),
+        repo: JobRepo::new(Db::memory()),
+    }
+}
+
+async fn tracked(store: &JobStore, id: &JobId) -> Arc<Job> {
+    store.jobs.lock().await[id].clone()
+}
+
+/// Wait until a job's supervisor is over: it has made its last write. (It holds the
+/// sender of `done` to the end.)
+async fn supervisor_over(job: &Job) {
+    let mut done = job.done.clone();
+    let over = async { while done.changed().await.is_ok() {} };
+    let over = tokio::time::timeout(Duration::from_secs(20), over).await;
+    over.expect("the supervisor never ended");
+}
+
+/// Refuse every write of a job's status, as a full disk would.
+const REFUSE_STATUS: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF status ON jobs \
+                             BEGIN SELECT RAISE(ABORT, 'refused'); END";
+
+async fn sql(store: &JobStore, batch: &'static str) {
+    let db = store.repo.db();
+    db.call(move |c| c.execute_batch(batch)).await.unwrap();
+}
+
+/// Whether `waiting` has yet to return, after giving it a turn.
+async fn still_waiting<T>(waiting: &mut (impl Future<Output = T> + Unpin)) -> bool {
+    tokio::time::timeout(Duration::ZERO, waiting).await.is_err()
+}
+
 /// Wait for the waiter task to persist a job's final state. Returns the
 /// finished row's `(status, code, error, output_tail)`.
 async fn await_row(db: &Db, id: &JobId) -> (String, Option<i64>, Option<String>, Option<String>) {
@@ -46,6 +87,11 @@ async fn await_tail(db: &Db, id: &JobId) -> Option<String> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     None
+}
+
+async fn row_pgid(store: &JobStore, id: &JobId) -> Option<i64> {
+    let target = store.repo.kill_target(id).await.unwrap();
+    target.expect("row exists").pgid
 }
 
 async fn row_status(db: &Db, id: &str) -> Option<String> {
@@ -240,6 +286,94 @@ async fn title_labels_the_id_and_the_row_stores_it_normalized() {
         .await
         .unwrap();
     assert_eq!(title.as_deref(), Some("deploy-check-2J-forged"));
+}
+
+/// A job must not see the server's own secrets, and must see the rest of its
+/// environment untouched. `set_var` would race the parallel tests, so this test
+/// runs itself again as a child process that really has the variables.
+#[tokio::test]
+async fn a_job_gets_the_server_s_environment_without_its_secrets() {
+    const SELF: &str = "jobs::tests::a_job_gets_the_server_s_environment_without_its_secrets";
+    const SECRET: [&str; 6] = [
+        "MCP_SSH_USER",
+        "MCP_SSH_PASS",
+        "SENTRY_DSN",
+        "NOTIFY_SOCKET",
+        "WATCHDOG_USEC",
+        "WATCHDOG_PID",
+    ];
+    const RERUN: &str = "SCRUB_TEST_RERUN";
+    let path = std::env::var("PATH").unwrap();
+    let kept = [
+        ("MCP_SSH_DB", "/kept/mcp-ssh.db"),
+        ("PATH", &path),
+        (RERUN, "a value=with, odd  text"),
+    ];
+
+    if std::env::var_os(RERUN).is_none() {
+        let rerun = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", SELF])
+            .env_clear()
+            .envs(kept)
+            .envs(SECRET.map(|name| (name, "leaked")))
+            .output()
+            .await
+            .unwrap();
+        let out = String::from_utf8_lossy(&rerun.stdout);
+        assert!(
+            rerun.status.success() && out.contains("1 passed"),
+            "{out}{}",
+            String::from_utf8_lossy(&rerun.stderr)
+        );
+        return;
+    }
+
+    let r = store(Duration::from_secs(5))
+        .run("env".into(), None, None, false, false, JobMeta::default())
+        .await
+        .unwrap();
+    let RunResult::Inline { page, .. } = r else {
+        panic!("env is fast — should be inline");
+    };
+    let mut seen: Vec<(&str, &str)> = page
+        .lines
+        .iter()
+        .filter_map(|line| line.split_once('='))
+        // The shell's own additions.
+        .filter(|(name, _)| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name))
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, kept);
+}
+
+/// A relative job dir (`.env.example` has one) is the server's, not the job's: a
+/// `cwd` must not move where the job's output goes.
+#[tokio::test]
+async fn a_relative_job_dir_still_captures_a_job_with_a_cwd() {
+    let base = tempfile::tempdir().unwrap();
+    let depth = std::env::current_dir().unwrap().components().count();
+    let up = PathBuf::from("../".repeat(depth));
+    let dir = up.join(base.path().strip_prefix("/").unwrap()).join("jobs");
+    let store = JobStore::new(dir, Duration::from_secs(5), Shell::sh(), Db::memory()).unwrap();
+    // Deeper than `up` climbs, so the relative path means another place from here.
+    let elsewhere = base.path().join("d/".repeat(depth));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let r = store
+        .run(
+            "echo captured".into(),
+            Some(elsewhere.to_string_lossy().into_owned()),
+            None,
+            false,
+            false,
+            JobMeta::default(),
+        )
+        .await
+        .unwrap();
+    let RunResult::Inline { state, page, .. } = r else {
+        panic!("fast command should be inline");
+    };
+    assert!(matches!(state, JobState::Exited { code: 0 }), "{state:?}");
+    assert_eq!(page.lines, ["captured"]);
 }
 
 /// K14: a bad `cwd` fails by name and leaves no reserved log behind.
@@ -593,6 +727,82 @@ async fn kill_of_a_finished_job_reaches_what_it_left_running() {
     assert!(gone_soon(&pid).await);
 }
 
+/// A finished job names a group only while that holds a process. With nothing left
+/// behind, the finished row never carries the number; with a leftover, it goes when
+/// the leftover does.
+#[tokio::test]
+async fn a_finished_job_forgets_its_group_once_it_is_gone() {
+    let store = store_without_reaper();
+    let clean = bg(&store, "true").await;
+    supervisor_over(&*tracked(&store, &clean).await).await;
+    assert_eq!(row_pgid(&store, &clean).await, None);
+
+    let left = bg(&store, "sleep 300 & echo \"pid:$!\"").await;
+    let pid = logged_pid(&store, &left).await;
+    await_row(store.repo.db(), &left).await;
+    assert!(row_pgid(&store, &left).await.is_some(), "still killable");
+    // The leftover ends on its own, not through a kill of the job.
+    signal::send(pid.parse().unwrap(), libc::SIGKILL);
+    assert!(gone_soon(&pid).await);
+    supervisor_over(&*tracked(&store, &left).await).await;
+    for id in [&clean, &left] {
+        assert_eq!(row_pgid(&store, id).await, None, "{id}");
+        assert!(
+            matches!(store.kill(id).await.unwrap(), KillOutcome::NotRunning { status } if status == "exited"),
+            "{id}"
+        );
+    }
+}
+
+/// The live handle follows the same rule as the row (see `signal::tests`): a process
+/// that has a finished job's very pid is somebody else. Here, this test's own child.
+#[tokio::test]
+async fn kill_of_a_finished_job_never_signals_a_reused_number() {
+    let store = store(Duration::from_secs(5));
+    let mut stranger = tokio::process::Command::new("sleep")
+        .arg("300")
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let id = JobId::from("finished");
+    let job = Arc::new(Job {
+        log_path: store.dir.join("finished.log"),
+        pgid: Mutex::new(ProcessGroupId::new(stranger.id().unwrap())),
+        interactive: false,
+        state: Arc::new(Mutex::new(JobState::Exited { code: 0 })),
+        done: watch::channel(true).1,
+        kill_reason: Mutex::new(None),
+    });
+    store.jobs.lock().await.insert(id.clone(), job);
+    assert!(
+        matches!(store.kill(&id).await.unwrap(), KillOutcome::NotRunning { status } if status == "exited")
+    );
+    assert!(stranger.try_wait().unwrap().is_none(), "not signalled");
+}
+
+/// A finish that could not be written (a full disk) leaves the row `running`. The
+/// next reaper pass records it, so `list` stops saying so.
+#[tokio::test]
+async fn a_finish_the_store_refused_is_recorded_by_the_next_pass() {
+    let store = store_without_reaper();
+    sql(&store, REFUSE_STATUS).await;
+    let done = bg(&store, "echo out; exit 3").await;
+    let live = bg(&store, "sleep 300").await;
+    supervisor_over(&*tracked(&store, &done).await).await;
+    sql(&store, "DROP TRIGGER refuse").await;
+    let status = async |id: &JobId| row_status(store.repo.db(), id.as_ref()).await.unwrap();
+    assert_eq!(status(&done).await, "running", "the finish was refused");
+
+    reaper::reaper_pass(&store.jobs, &store.repo, &store.dir).await;
+
+    let (word, code, _, tail) = await_row(store.repo.db(), &done).await;
+    assert_eq!((word.as_str(), code), ("exited", Some(3)));
+    assert_eq!(tail.as_deref(), Some("out\n"));
+    assert_eq!(status(&live).await, "running");
+    store.kill(&live).await.unwrap();
+}
+
 /// A job whose process group outlived the process that started it is tracked
 /// only by its DB row — `kill` must reach it through the persisted pgid.
 #[tokio::test]
@@ -737,6 +947,76 @@ async fn leftovers_past_the_log_cap_are_killed_and_the_job_says_why() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the job never said why its leftovers died");
+}
+
+/// A job killed for the cap keeps that reason when its group is slow to die (a
+/// writer still held up in the kernel): the same breach is not found a second time,
+/// killed for again, and put down to what the job "left running".
+#[tokio::test]
+async fn a_cap_kill_keeps_its_reason_when_the_group_is_slow_to_die() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut store = store_without_reaper();
+    store.log_cap = 64 * 1024;
+    let id = bg(&store, "sleep 300").await;
+    let job = tracked(&store, &id).await;
+    let pgid = job.pgid.lock().await.unwrap();
+    // This test is the member's parent: killed with the group, it stays in it as a
+    // zombie until reaped below, which keeps the group alive.
+    let mut slow = std::process::Command::new("sleep")
+        .arg("300")
+        .process_group(pgid.get())
+        .spawn()
+        .unwrap();
+
+    // The supervisor gets no further than waking waiters while the database is busy.
+    let (release, busy) = std::sync::mpsc::channel::<()>();
+    let (holding, held) = tokio::sync::oneshot::channel();
+    let db = store.repo.db().clone();
+    tokio::spawn(async move {
+        db.call(move |_| {
+            let _ = holding.send(());
+            let _ = busy.recv();
+            Ok(())
+        })
+        .await
+    });
+    held.await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&job.log_path)
+        .unwrap()
+        .set_len(store.log_cap + 1)
+        .unwrap();
+    store.wait(&id, Duration::from_secs(20)).await;
+
+    // The cap kill is over. Whoever signals the group from here on hits this one.
+    let mut later = tokio::process::Command::new("sleep")
+        .arg("300")
+        .process_group(pgid.get())
+        .spawn()
+        .unwrap();
+    // On a paused clock this is no wait: time moves only while the supervisor has
+    // nothing left to do, so it gets ten looks (`LOG_CAP_EVERY`) on any machine.
+    tokio::time::pause();
+    drop(release);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    // The first fatal signal is the one a process is reported to have died of.
+    signal::send(later.id().unwrap().cast_signed(), libc::SIGTERM);
+    let died = later.wait().await.unwrap();
+    assert_eq!(
+        died.signal(),
+        Some(libc::SIGTERM),
+        "the group was killed again"
+    );
+    slow.wait().unwrap();
+    supervisor_over(&job).await;
+    let (state, _) = store.poll(&id, None, None).await.unwrap().unwrap();
+    assert!(
+        matches!(&state, JobState::Failed { error } if error == LOG_CAP_REASON),
+        "{state:?}"
+    );
 }
 
 /// K6: a request cancelled after the spawn — here while the row insert waits
@@ -1012,9 +1292,10 @@ async fn poll_surfaces_read_error_while_job_is_tracked() {
     let store = store(Duration::from_secs(5));
     let job = Arc::new(Job {
         log_path: store.dir.join("gone.log"), // never created
-        pgid: None,
+        pgid: Mutex::new(None),
         interactive: false,
         state: Arc::new(Mutex::new(JobState::Running)),
+        done: watch::channel(false).1,
         kill_reason: Mutex::new(None),
     });
     let id = JobId::from("gone");
@@ -1022,6 +1303,227 @@ async fn poll_surfaces_read_error_while_job_is_tracked() {
     assert!(matches!(
         store.poll(&id, None, None).await,
         Err(JobError::Log(_))
+    ));
+}
+
+/// Poll `id` while this process tracks it, then again as one it only has the row of.
+async fn poll_both_ways(
+    store: &JobStore,
+    id: &JobId,
+    cursor: Option<u64>,
+) -> [Result<Option<(JobState, TailPage)>, JobError>; 2] {
+    let tracked = store.poll(id, cursor, Some(2)).await;
+    let job = store.jobs.lock().await.remove(id).expect("tracked");
+    let untracked = store.poll(id, cursor, Some(2)).await;
+    store.jobs.lock().await.insert(id.clone(), job);
+    [tracked, untracked]
+}
+
+/// A finished job whose log is gone is served from the tail saved in its row, the
+/// same whether or not this process still tracks it.
+#[tokio::test]
+async fn a_finished_job_whose_log_is_gone_is_served_its_saved_tail() {
+    let store = store_without_reaper();
+    let id = bg(&store, "seq 1 1000; exit 3").await;
+    let quiet = bg(&store, "true").await;
+    for id in [&id, &quiet] {
+        let job = tracked(&store, id).await;
+        supervisor_over(&job).await;
+    }
+    let (_, live) = store.poll(&id, None, Some(2)).await.unwrap().unwrap();
+    for id in [&id, &quiet] {
+        std::fs::remove_file(&tracked(&store, id).await.log_path).unwrap();
+    }
+
+    // A cursor from the live log lies past the end of the shorter tail, and reads as
+    // its end: the newest page again.
+    for cursor in [None, live.older] {
+        for polled in poll_both_ways(&store, &id, cursor).await {
+            let (state, page) = polled.unwrap().unwrap();
+            assert!(matches!(state, JobState::Exited { code: 3 }), "{state:?}");
+            assert_eq!(page.lines, ["999", "1000"], "{cursor:?}");
+            let older = store.poll(&id, page.older, Some(2)).await.unwrap().unwrap();
+            assert_eq!(older.1.lines, ["997", "998"], "the tail's own cursor");
+        }
+    }
+    // A tail was saved and it is empty: this job really printed nothing.
+    for polled in poll_both_ways(&store, &quiet, None).await {
+        let (state, page) = polled.unwrap().unwrap();
+        assert!(matches!(state, JobState::Exited { code: 0 }), "{state:?}");
+        assert!(page.lines.is_empty() && page.older.is_none(), "{page:?}");
+    }
+}
+
+/// With the log gone and no tail saved, polling is an error, never an empty page: a
+/// job still running, and one whose finish could not be written.
+#[tokio::test]
+async fn a_lost_log_with_no_saved_tail_is_an_error_not_an_empty_page() {
+    let store = store_without_reaper();
+    sql(
+        &store,
+        "CREATE TRIGGER full BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .await;
+    let running = bg(&store, "sleep 300").await;
+    let unsaved = bg(&store, "echo out; exit 3").await;
+    supervisor_over(&*tracked(&store, &unsaved).await).await;
+    for id in [&running, &unsaved] {
+        std::fs::remove_file(&tracked(&store, id).await.log_path).unwrap();
+        for polled in poll_both_ways(&store, id, None).await {
+            assert!(matches!(polled, Err(JobError::Log(_))), "{id}: {polled:?}");
+        }
+    }
+    store.kill(&running).await.unwrap();
+}
+
+/// A saved tail comes with the job's real end, even if the row still says `running`.
+#[tokio::test]
+async fn a_saved_tail_is_not_served_with_a_stale_running() {
+    let store = store_without_reaper();
+    sql(&store, REFUSE_STATUS).await;
+    let id = bg(&store, "echo out; exit 3").await;
+    let job = tracked(&store, &id).await;
+    supervisor_over(&job).await;
+    std::fs::remove_file(&job.log_path).unwrap();
+    let (state, page) = store.poll(&id, None, None).await.unwrap().unwrap();
+    assert!(matches!(state, JobState::Exited { code: 3 }), "{state:?}");
+    assert_eq!(page.lines, ["out"]);
+}
+
+/// A job the reaper evicts between a poll's lookup and its read is an unknown job,
+/// not a lost log. The poll is held up between the two by the job's state lock.
+#[tokio::test]
+async fn a_job_evicted_during_a_poll_is_unknown() {
+    let store = store_without_reaper();
+    let id = bg(&store, "echo out").await;
+    let job = tracked(&store, &id).await;
+    supervisor_over(&job).await;
+
+    let state = job.state.lock().await;
+    let mut polling = Box::pin(store.poll(&id, None, None));
+    assert!(still_waiting(&mut polling).await);
+    // As `reap_once` does: the row, the entry, then the log.
+    store.repo.delete(vec![id.clone()]).await.unwrap();
+    store.jobs.lock().await.remove(&id);
+    std::fs::remove_file(&job.log_path).unwrap();
+    drop(state);
+    assert!(polling.await.unwrap().is_none());
+}
+
+/// The supervisor wakes waiters before it writes the row. A poll in between must
+/// report the end it can see in memory, not the row's stale `running`.
+#[tokio::test]
+async fn poll_never_reports_a_finished_job_as_running() {
+    let store = store_without_reaper();
+    let id = JobId::from("finished");
+    let log_path = store.dir.join("finished.log");
+    std::fs::write(&log_path, "out\n").unwrap();
+    let job = Arc::new(Job {
+        log_path,
+        pgid: Mutex::new(None),
+        interactive: false,
+        state: Arc::new(Mutex::new(JobState::Exited { code: 3 })),
+        done: watch::channel(true).1,
+        kill_reason: Mutex::new(None),
+    });
+    store.jobs.lock().await.insert(id.clone(), job);
+    store
+        .repo
+        .insert_running(&id, &JobMeta::default(), 1, None, None, false)
+        .await
+        .unwrap();
+    let (state, page) = store.poll(&id, None, None).await.unwrap().unwrap();
+    assert!(matches!(state, JobState::Exited { code: 3 }), "{state:?}");
+    assert_eq!(page.lines, ["out"]);
+}
+
+/// `wait` ends once the job's final state is known, not before, and a poll right
+/// after says how it ended, though the row doesn't yet: its write is refused here,
+/// where it would only be late.
+#[tokio::test]
+async fn a_poll_right_after_wait_reports_the_final_state() {
+    let store = store_without_reaper();
+    sql(&store, REFUSE_STATUS).await;
+    let go = store.dir.join("go");
+    // Bounded: a test run that is killed can't say `go`, and leaves the job behind.
+    let cmd = format!(
+        "n=0; until [ -e '{}' ] || [ $((n+=1)) -gt 6000 ]; do sleep 0.01; done; echo out; exit 3",
+        go.display()
+    );
+    let id = bg(&store, &cmd).await;
+    let job = tracked(&store, &id).await;
+    let leader = job.pgid.lock().await.unwrap().get().to_string();
+
+    let mut waiting = Box::pin(store.wait(&id, Duration::from_secs(300)));
+    assert!(still_waiting(&mut waiting).await, "the job is running");
+    // The supervisor reaps the job, and can't record its state while this is held.
+    let state = job.state.lock().await;
+    std::fs::write(&go, "").unwrap();
+    assert!(gone_soon(&leader).await);
+    assert!(still_waiting(&mut waiting).await, "no final state yet");
+    drop(state);
+    let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+    waited.expect("wait outlasted the job");
+
+    let (state, page) = store.poll(&id, None, None).await.unwrap().unwrap();
+    assert!(matches!(state, JobState::Exited { code: 3 }), "{state:?}");
+    assert_eq!(page.lines, ["out"]);
+    let row = row_status(store.repo.db(), id.as_ref()).await;
+    assert_eq!(row.as_deref(), Some("running"), "the row was behind");
+}
+
+/// `wait` gives up at its limit, holding up no other call meanwhile, and one that
+/// is dropped half-way leaves nothing behind. The clock is paused: it moves only
+/// while there is nothing else to do.
+#[tokio::test(start_paused = true)]
+async fn wait_stops_at_its_limit_and_can_be_dropped() {
+    let store = store_without_reaper();
+    let id = bg(&store, "sleep 300").await;
+    let job = tracked(&store, &id).await;
+    let handles = Arc::strong_count(&job);
+
+    let limit = Duration::from_secs(60);
+    let started = tokio::time::Instant::now();
+    let waited = tokio::time::timeout(2 * limit, store.wait(&id, limit)).await;
+    assert!(waited.is_ok(), "wait outlasted its limit");
+    assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+
+    let mut waiting = Box::pin(store.wait(&id, limit));
+    assert!(still_waiting(&mut waiting).await);
+    let polled = tokio::time::timeout(limit / 2, store.poll(&id, None, None)).await;
+    let polled = polled.expect("a wait must not block a poll").unwrap();
+    assert!(matches!(polled, Some((JobState::Running, _))));
+    assert!(still_waiting(&mut waiting).await, "waiting all along");
+
+    drop(waiting);
+    assert_eq!(Arc::strong_count(&job), handles);
+    store.kill(&id).await.unwrap();
+}
+
+/// `wait` has nothing to wait for: an unknown id, a job left by a previous process,
+/// and a finished one, whether it left nothing running or a `server &`.
+#[tokio::test]
+async fn wait_returns_at_once_when_there_is_nothing_to_wait_for() {
+    let store = store_without_reaper();
+    let untracked = JobId::from("untracked");
+    store
+        .repo
+        .insert_running(&untracked, &JobMeta::default(), 1, None, None, false)
+        .await
+        .unwrap();
+    let clean = bg(&store, "true").await;
+    supervisor_over(&*tracked(&store, &clean).await).await;
+    let leftovers = bg(&store, "sleep 300 & echo \"pid:$!\"").await;
+    await_row(store.repo.db(), &leftovers).await;
+    for id in [&JobId::from("no-such-job"), &untracked, &clean, &leftovers] {
+        let mut waiting = Box::pin(store.wait(id, Duration::from_secs(300)));
+        assert!(!still_waiting(&mut waiting).await, "{id}");
+    }
+    let pid = logged_pid(&store, &leftovers).await;
+    assert!(alive(&pid), "the leftover was still running");
+    assert!(matches!(
+        store.kill(&leftovers).await.unwrap(),
+        KillOutcome::KilledLeftovers
     ));
 }
 

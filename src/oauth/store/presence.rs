@@ -44,11 +44,15 @@ impl Store {
                     [&client_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if last_used.is_none_or(|at| now - at >= TOUCH_EVERY) {
-                    conn.execute(
+                if last_used.is_none_or(|at| now - at >= TOUCH_EVERY)
+                    && let Err(error) = conn.execute(
                         "UPDATE clients SET last_used_unix = ?1 WHERE client_id = ?2",
                         (now, &client_id),
-                    )?;
+                    )
+                {
+                    // Presence is a courtesy; a full disk must not lock out a valid
+                    // bearer.
+                    tracing::warn!(%error, "could not record an agent's last use");
                 }
                 Ok(Some(Agent::new(client_id, name.as_deref())))
             })
@@ -79,17 +83,18 @@ impl Store {
     }
 
     /// Every client holding a live access or refresh token, most recently used
-    /// first — the `mcp-ssh sessions` view.
+    /// first — the `mcp-ssh sessions` view. Read from the tokens, so a login whose
+    /// registration row is gone still shows, with a label to revoke it by.
     pub async fn logged_in_agents(&self) -> Result<Vec<AgentActivity>, StoreUnavailable> {
         let now = now_unix();
         self.db
             .call(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT client_id, MAX(client_name), MAX(last_used_unix) FROM clients \
-                     WHERE client_id IN ( \
+                    "SELECT live.client_id, MAX(client_name), MAX(last_used_unix) FROM ( \
                          SELECT client_id FROM access_tokens WHERE expires_unix > ?1 \
-                         UNION SELECT client_id FROM refresh_tokens WHERE expires_unix > ?1) \
-                     GROUP BY client_id ORDER BY MAX(last_used_unix) DESC NULLS LAST",
+                         UNION SELECT client_id FROM refresh_tokens WHERE expires_unix > ?1 \
+                     ) AS live LEFT JOIN clients ON clients.client_id = live.client_id \
+                     GROUP BY live.client_id ORDER BY MAX(last_used_unix) DESC NULLS LAST",
                 )?;
                 stmt.query_map([now], |r| {
                     Ok(AgentActivity {

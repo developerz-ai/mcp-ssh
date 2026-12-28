@@ -9,42 +9,38 @@
 //! closure — never held across an `.await`.
 //!
 //! The schema is versioned by `PRAGMA user_version`: `migrations::MIGRATIONS` is an ordered,
-//! forward-only list, each step applied in its own `BEGIN IMMEDIATE` transaction.
-//! A schema change is a new function appended there — nothing else.
+//! forward-only list, its pending steps applied in one `BEGIN IMMEDIATE` transaction
+//! once a snapshot of the old version is safe on disk (`copy`). A schema change is a
+//! new function appended there — nothing else.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
+mod copy;
+mod error;
+mod live;
 mod migrations;
 
+pub use error::DbError;
+pub use live::LiveFiles;
 use migrations::{SCHEMA_VERSION, migrate, user_version};
 
-#[derive(Debug, thiserror::Error)]
-pub enum DbError {
-    #[error("database {0} does not exist (has the server been started?)")]
-    Missing(PathBuf),
-    #[error(
-        "database schema v{found} is newer than this binary supports (v{supported}); \
-         upgrade mcp-ssh rather than run an older binary against it"
-    )]
-    NewerSchema { found: i64, supported: i64 },
-    #[error(
-        "database schema v{found} is older than this binary's (v{supported}); \
-         restart the server once to migrate it"
-    )]
-    OlderSchema { found: i64, supported: i64 },
-    #[error("database file {0}: {1}")]
-    Io(PathBuf, #[source] std::io::Error),
-    #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
-}
+/// How long a statement waits for a lock another process holds.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Size the WAL is cut back to once it is reused. SQLite checkpoints it at about
+/// 4 MB, but one large write (an upgrade), or writes made while a backup reads, grow
+/// it past that, and without a limit the file keeps its largest size.
+const WAL_LIMIT_BYTES: i64 = 8 * 1024 * 1024;
 
 /// Handle to the shared SQLite connection. Cheap to clone (`Arc`).
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    files: LiveFiles,
 }
 
 impl std::fmt::Debug for Db {
@@ -62,8 +58,9 @@ impl Db {
         create_owner_only(path)?;
         let mut conn = Connection::open(path)?;
         set_pragmas(&conn)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        migrate(&mut conn)?;
+        enter_wal(&conn)?;
+        conn.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)?;
+        migrate(&mut conn, Some(path))?;
         // WAL mode creates `-wal`/`-shm`; SQLite gives them the main file's mode,
         // but a pre-existing loose one (from before this fix) is tightened here.
         for p in [
@@ -73,7 +70,7 @@ impl Db {
         ] {
             tighten_if_present(&p)?;
         }
-        Ok(Self::wrap(conn))
+        Self::on_disk(conn, path)
     }
 
     /// Open an *existing* database for the local admin commands: never creates the
@@ -87,6 +84,12 @@ impl Db {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
+        // The last connection to close deletes the WAL, and file locks decide which is
+        // the last. The server keeps its own by never opening these files a second time
+        // (`LiveFiles`). Second line of defence: should it lose them all the same, or be
+        // an older one that does open them, this close must not delete the WAL it is
+        // still writing to.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         set_pragmas(&conn)?;
         match user_version(&conn)? {
             v if v > SCHEMA_VERSION => Err(DbError::NewerSchema {
@@ -97,7 +100,7 @@ impl Db {
                 found: v,
                 supported: SCHEMA_VERSION,
             }),
-            _ => Ok(Self::wrap(conn)),
+            _ => Self::on_disk(conn, path),
         }
     }
 
@@ -105,14 +108,41 @@ impl Db {
     #[cfg(test)]
     pub fn memory() -> Self {
         let mut conn = Connection::open_in_memory().expect("open in-memory db");
-        migrate(&mut conn).expect("migrate in-memory db");
+        migrate(&mut conn, None).expect("migrate in-memory db");
         Self::wrap(conn)
     }
 
     fn wrap(conn: Connection) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            files: LiveFiles::default(),
         }
+    }
+
+    /// [`Db::wrap`] for a connection to the database file at `path`.
+    fn on_disk(conn: Connection, path: &Path) -> Result<Self, DbError> {
+        Ok(Self {
+            files: LiveFiles::of(path).map_err(|e| DbError::Io(path.to_path_buf(), e))?,
+            ..Self::wrap(conn)
+        })
+    }
+
+    /// The files this database lives in, for whoever opens files by name.
+    pub fn live_files(&self) -> LiveFiles {
+        self.files.clone()
+    }
+
+    /// One trivial read, for the health check. It takes a read transaction on the
+    /// file, which a bare `SELECT 1` would not.
+    pub async fn ping(&self) -> rusqlite::Result<()> {
+        self.call(|conn| user_version(conn).map(drop)).await
+    }
+
+    /// Write a consistent copy of the database to `dest`, a new owner-only file,
+    /// while other processes keep using it. An existing file is refused, and a
+    /// failure leaves nothing at `dest`.
+    pub async fn backup(&self, dest: PathBuf) -> Result<(), DbError> {
+        self.call(move |conn| Ok(copy::backup(conn, &dest))).await?
     }
 
     /// Run `f` against the connection on the blocking pool. The guard lives only
@@ -149,8 +179,26 @@ impl Db {
 /// needs a lock) then retries a momentary lock held by the other process (server
 /// vs. admin CLI) instead of failing with "database is locked".
 fn set_pragmas(conn: &Connection) -> rusqlite::Result<()> {
-    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", "ON")
+}
+
+/// Put the database in WAL mode, which a new one and a restored copy are not in yet.
+/// The switch upgrades a read lock, and there SQLite reports another process's lock
+/// at once instead of waiting out `busy_timeout`, so the wait is here.
+fn enter_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
 
 // ---- file modes ----

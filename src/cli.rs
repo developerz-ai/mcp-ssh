@@ -1,5 +1,8 @@
 //! Command-line surface: `serve` (run the server), `set-auth` (configure creds and
 //! revoke existing sessions), and the local admin commands.
+use std::path::PathBuf;
+
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -21,7 +24,8 @@ pub enum Command {
         #[arg(long, short)]
         port: Option<u16>,
     },
-    /// Set the HTTP username/password used for auth. Prompts for the password.
+    /// Set the login (one username and password) and end every session. Prompts for
+    /// the password.
     SetAuth {
         /// Username.
         user: String,
@@ -39,9 +43,18 @@ pub enum Command {
     },
     /// Summarise OAuth sessions (durable access/refresh tokens).
     Sessions {
-        /// Revoke every session instead: all clients must log in again.
-        #[arg(long)]
-        revoke: bool,
+        /// End sessions instead: every client's, or only AGENT's (a label as listed
+        /// by `mcp-ssh sessions`; quote one that has spaces).
+        // Three states: absent, alone (everyone), with a label. The parser refuses
+        // an empty label, so `--revoke="$UNSET"` can't end up meaning everyone.
+        #[arg(long, value_name = "AGENT", value_parser = NonEmptyStringValueParser::new())]
+        revoke: Option<Option<String>>,
+    },
+    /// Copy the server's state (logins, clients, job history) to a new file, while
+    /// it runs. The copy is private to you and never overwrites a file.
+    Backup {
+        /// File to create.
+        dest: PathBuf,
     },
 }
 
@@ -53,3 +66,7 @@ pub enum JobCommand {
         id: String,
     },
 }
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

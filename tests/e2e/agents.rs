@@ -1,14 +1,18 @@
 //! Several agents on one host: two independently registered OAuth clients, each
 //! with its own bearer and session, working at the same time — and seeing each
 //! other in `job(action="list")`, in replies about each other's jobs, and in the
-//! admin CLI.
+//! admin CLI, which can log out one of them.
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use reqwest::StatusCode;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
-use crate::client::{Session, job_id, poll_until};
+use crate::client::{Session, http, job_id, poll_until};
 use crate::harness::Server;
+use crate::oauth::login;
 
 /// Concurrency: neither agent waits on the other. Both background a slow job in
 /// the same second under the same title (two distinct ids); while one sits in a
@@ -182,6 +186,88 @@ async fn agents_see_each_other_and_whose_job_is_whose() {
             "a control character reached the terminal: {out:?}"
         );
     }
+}
+
+/// `mcp-ssh sessions --revoke <agent>` logs out that agent alone: its bearer is
+/// refused from the next request on, while the other keeps its session.
+#[tokio::test]
+async fn revoking_one_agent_leaves_the_other_logged_in() {
+    let server = Server::start().await;
+    let mut alpha = server.session_as("alpha").await;
+    let mut beta = server.session_as("beta").await;
+    let (presence, _) = list(&mut alpha).await;
+    let alpha_label = between(&presence, "you (", ")");
+
+    let out = admin(&server, &["sessions", "--revoke", &alpha_label]);
+    assert!(out.contains("revoked 2 tokens"), "{out}");
+
+    let refused = http()
+        .get(format!("{}/mcp", server.base))
+        .bearer_auth(alpha.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let r = beta.call("bash", json!({ "cmd": "echo still-here" })).await;
+    assert!(!r.is_error && r.text.contains("still-here"), "{r:?}");
+    let sessions = admin(&server, &["sessions"]);
+    assert!(
+        !sessions.contains(&alpha_label) && sessions.contains("beta#"),
+        "{sessions}"
+    );
+}
+
+/// A request whose headers were accepted before the revocation, and whose body came
+/// after it, does not run. `Expect: 100-continue` tells the two apart: the server says
+/// `100 Continue` when it first reads the body, which is after it checked the token.
+#[tokio::test]
+async fn a_request_finished_after_a_revocation_is_refused() {
+    let server = Server::start().await;
+    let token = login(&server.base).await;
+    let host = server.base.strip_prefix("http://").unwrap();
+    let body = json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "0" }
+        }
+    })
+    .to_string();
+    let status = async |socket: &mut TcpStream| {
+        let mut line = [0; 12];
+        socket.read_exact(&mut line).await.unwrap();
+        String::from_utf8_lossy(&line).into_owned()
+    };
+    let open = async |token: &str| {
+        let mut socket = TcpStream::connect(host).await.unwrap();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let answer = status(&mut socket).await;
+        (socket, answer)
+    };
+    let finish = async |mut socket: TcpStream| {
+        let mut rest_of_the_100 = [0; " Continue\r\n\r\n".len()];
+        socket.read_exact(&mut rest_of_the_100).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        status(&mut socket).await
+    };
+
+    let (_, refused) = open("not-a-token").await;
+    assert_eq!(refused, "HTTP/1.1 401", "no 100 before the first check");
+    let (live, accepted) = open(&token).await;
+    assert_eq!(accepted, "HTTP/1.1 100");
+    assert_eq!(finish(live).await, "HTTP/1.1 200", "a live token");
+
+    let (late, accepted) = open(&token).await;
+    assert_eq!(accepted, "HTTP/1.1 100");
+    admin(&server, &["sessions", "--revoke"]);
+    assert_eq!(finish(late).await, "HTTP/1.1 401");
 }
 
 /// `job(action="list")` split into its presence line and its job rows.

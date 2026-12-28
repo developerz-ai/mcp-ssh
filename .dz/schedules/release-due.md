@@ -21,7 +21,8 @@ Nothing real: no release. Say why either way: a release ask opens with your reas
 git fetch --tags --unshallow origin 2>/dev/null || git fetch --tags origin
 last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main)
 git log --format='%h %cI %s' "$last"..origin/main -- src Cargo.toml Cargo.lock Dockerfile deploy/debian deploy/mcp-ssh.service
-grep -m1 '^version' Cargo.toml
+stamped=$(git show origin/main:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1); echo "stamped: $stamped"
+git ls-remote --tags origin "v$stamped"   # the stamped version's tag; nothing: never pushed
 ```
 
 The pathspec names what ships in the binary, the image and the `.deb`. `deploy/install.sh` is served from `main` directly and needs no release.
@@ -30,7 +31,8 @@ The pathspec names what ships in the binary, the image and the `.deb`. `deploy/i
 |---|---|
 | a command above failed | no verdict: surface it, file nothing |
 | empty | nothing |
-| the stamped version is already ahead of `$last` | nothing: a release is in flight, watch `ci.yml` on the tag |
+| the stamped version is already ahead of `$last`, and its tag is pushed | nothing: a release is in flight, watch `ci.yml` on the tag |
+| the stamped version is already ahead of `$last`, and its tag was never pushed | no new release: this one is merged and needs its tag. One ask, **Release `<stamped>`**, saying so, with only steps 4 and 5 of the ask below: `<next>` is `<stamped>`, and `<merge sha>` the commit that stamped it, `git log -1 --format=%H -G'^version = ' origin/main -- Cargo.toml` |
 | the oldest shipping commit is under 24 h old | usually nothing: next week's checkup sees it |
 | `main`'s latest `ci.yml` push run is not `success` | nothing: `cron.base_red_ask` owns a red `main` |
 | a breaking change in the window | no release ask. If no open issue titled `Major release pending` exists, file one for a maintainer, with no release steps |
@@ -43,7 +45,7 @@ The pathspec names what ships in the binary, the image and the `.deb`. `deploy/i
 Pre-flight guard: only a lane where `gh auth status` exits 0 files the ask. File nothing if an open issue title from `gh api --paginate "repos/developerz-ai/mcp-ssh/issues?state=open" | jq -r '.[] | select(.pull_request == null) | .title'` is exactly `Release <next>`, or an open PR title from `gh api --paginate "repos/developerz-ai/mcp-ssh/pulls?state=open" | jq -r '.[].title'` matches `^chore\(release\):`. A failed read is no verdict. Body, for the box that takes it:
 
 1. Re-run Decide on fresh `main`; still needed, or stop.
-2. Bump `version` in `Cargo.toml`, run `cargo update -p mcp-ssh` so `Cargo.lock` carries it. Move `docs/changelog/unreleased.md`'s entries to a new `docs/changelog/<next>.md`, reset `unreleased.md` to its heading, and add the `## [<next>] - <date>` entry at the top of `CHANGELOG.md` (one paragraph, linking the notes; update the `[Unreleased]` diff link). No source change.
+2. On a branch, run `bin/release <next>`. It bumps `Cargo.toml` and `Cargo.lock`, moves `docs/changelog/unreleased.md` to `docs/changelog/<next>.md`, starts a fresh `unreleased.md`, and writes the release's line in `CHANGELOG.md`; it commits nothing. It refuses when `unreleased.md` has no summary paragraph under its heading: write one (its first sentence, alone, says what the release is), commit it, and run it again. No source change.
 3. `bin/check`, then one PR titled `chore(release): <next>`. It merges on green like any PR, never `--admin`.
 4. After it merges: `git fetch origin`, confirm `git show <merge sha>:Cargo.toml` shows `<next>`, then `git tag -a v<next> -m "v<next>" <merge sha> && git push origin v<next>`.
 5. Watch `ci.yml` on the tag to the end: `version` (tag = Cargo.toml), the per-arch image smoke and push, `image-publish` (the multi-arch tag on GHCR), `deb`, then `release` (the GitHub Release with the `.deb` files and `SHA256SUMS`). A failure is an issue for a maintainer.

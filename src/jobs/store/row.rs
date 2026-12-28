@@ -5,11 +5,12 @@ use crate::agent::Agent;
 use crate::jobs::{JobId, JobState, JobStatus};
 
 /// A job's durable row, mapped back onto the domain types. `tail` is the bounded
-/// output snapshot saved when the job finished — empty when it has none yet.
+/// output snapshot saved when the job finished: empty for a job that printed nothing,
+/// `None` when nothing was saved (still running, or its log or row couldn't be used).
 #[derive(Debug)]
 pub(in crate::jobs) struct PersistedJob {
     pub(in crate::jobs) state: JobState,
-    pub(in crate::jobs) tail: String,
+    pub(in crate::jobs) tail: Option<String>,
 }
 
 /// A `running` row this process doesn't track, with what is needed to probe its

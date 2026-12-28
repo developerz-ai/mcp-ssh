@@ -91,7 +91,11 @@ async fn run_bounded(
 ) -> Result<ShOutput, ShError> {
     use tokio::io::AsyncReadExt;
 
-    let mut child = tokio::process::Command::new(prog)
+    let mut cmd = tokio::process::Command::new(prog);
+    // `grep` reads `/proc/self/environ` as readily as any file, and there `self`
+    // is this child: it must not hold the operator's password.
+    crate::jobs::scrub_env(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

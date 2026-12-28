@@ -9,6 +9,7 @@ mod db;
 mod jobs;
 #[cfg(test)]
 mod log_capture_tests;
+mod notify;
 mod oauth;
 mod sentry;
 mod tools;
@@ -36,6 +37,10 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "info,mcp_ssh=debug".into()),
         )
         .init();
+    // Every subcommand, not only `serve`: in Docker, `docker exec … mcp-ssh sessions`
+    // has the password in its environment too, and runs beside the agents' commands.
+    #[cfg(target_os = "linux")]
+    close_proc();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -61,16 +66,12 @@ async fn run() -> anyhow::Result<()> {
         Command::Jobs { all } => admin::jobs(all).await,
         Command::Job {
             action: JobCommand::Kill { id },
-        } => match admin::kill(&id).await {
-            // Nothing was killed: an operator outcome, not a fault — exit 1 with
-            // the sentence, and keep it out of error tracking.
-            Err(error) if error.is::<admin::KillNotDone>() => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-            other => other,
-        },
-        Command::Sessions { revoke } => admin::sessions(revoke).await,
+        } => admin::exit_if_not_done(admin::kill(&id).await),
+        Command::Sessions { revoke: None } => admin::sessions().await,
+        Command::Sessions {
+            revoke: Some(agent),
+        } => admin::exit_if_not_done(admin::revoke(agent).await),
+        Command::Backup { dest } => admin::exit_if_not_done(admin::backup(dest).await),
     }
 }
 
@@ -80,7 +81,8 @@ const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// `mcp-ssh set-auth <user>` — prompt for a password, write it to the config, and
 /// end every existing login: a credential change must lock out whoever held the
-/// old one, not just future logins.
+/// old one, not just future logins. A running server accepts the old password until
+/// it restarts, so the operator is told to revoke once more after that.
 async fn set_auth(user: String) -> anyhow::Result<()> {
     let pass = config::Password::new(rpassword::prompt_password("Password: ")?);
     let path = config::set_auth(&user, &pass)?;
@@ -96,7 +98,10 @@ async fn set_auth(user: String) -> anyhow::Result<()> {
              run `mcp-ssh sessions --revoke` once the server is up"
         ),
     }
-    println!("Restart the service to apply the new credentials.");
+    println!(
+        "Restart the service to apply the new credentials, then run \"mcp-ssh sessions --revoke\" \
+         to end any login made before the restart."
+    );
     Ok(())
 }
 
@@ -129,7 +134,7 @@ async fn serve(port: Option<u16>) -> anyhow::Result<()> {
             user: cfg.user.clone(),
             pass: cfg.pass.clone(),
         },
-        store: Arc::new(oauth::Store::new(database)),
+        store: Arc::new(oauth::Store::new(database.clone())),
         public_url: cfg.public_url.clone(),
         revalidate_every: auth::STREAM_REVALIDATE,
     };
@@ -138,21 +143,39 @@ async fn serve(port: Option<u16>) -> anyhow::Result<()> {
     let app = app::build(
         auth_state,
         store,
+        database,
         cfg.allowed_hosts.clone(),
         shutdown.clone(),
     );
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, "mcp-ssh listening on /mcp");
+    let notifier = Arc::new(notify::Notifier::from_env());
+    tokio::spawn(notifier.clone().announce());
     let signalled = shutdown.clone();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown_signal().await;
         // Ends every MCP session's SSE stream, so the graceful drain isn't held
         // open by connected clients.
         signalled.cancel();
+        notifier.stopping();
     });
     serve_until_drained(server.into_future(), shutdown, DRAIN_DEADLINE).await?;
     Ok(())
+}
+
+/// Close `/proc/<pid>/` to our own uid, as ssh-agent does: `environ` may hold the
+/// password and `mem` always does, and every command run here shares the uid. The
+/// kernel makes those files root's and refuses a ptrace attach. `exec` resets the
+/// flag, so commands are unaffected. The cost: this process leaves no core dump.
+#[cfg(target_os = "linux")]
+fn close_proc() {
+    let not_dumpable: libc::c_ulong = 0;
+    // SAFETY: PR_SET_DUMPABLE takes one integer by value; no pointer is involved.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, not_dumpable) } != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "commands run here can read this server's environment and memory");
+    }
 }
 
 /// Run `server` to completion — but once `shutdown` fires, give it only

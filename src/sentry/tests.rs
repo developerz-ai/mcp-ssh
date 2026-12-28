@@ -76,6 +76,35 @@ fn scrubs_pem_private_key_block() {
 }
 
 #[test]
+fn scrubs_a_quoted_key_in_text() {
+    // JSON or a `Debug`-printed map inside an error message: the quote after the
+    // key used to hide the separator, and the whole value went out.
+    for text in [
+        r#"bad body {"password":"hunter2"}"#,
+        r#"bad body {"access_token": "hunter2", "expires_in": 60}"#,
+        r#"bad body {\"refresh_token\":\"hunter2\"}"#,
+        "bad header {'Authorization': 'Bearer hunter2'}",
+    ] {
+        let out = scrub_str(text);
+        assert!(!out.contains("hunter2"), "{text:?} leaked: {out}");
+        assert!(out.starts_with("bad "), "context survives: {out}");
+    }
+}
+
+#[test]
+fn scrubs_a_bearer_token_named_by_no_key() {
+    let out = scrub_str("rejected Bearer hunter2-abc_123");
+    assert_eq!(out, "rejected Bearer ***REDACTED***");
+}
+
+#[test]
+fn scrubs_a_truncated_pem_block() {
+    let pem = concat!("key -----BEGIN PRIVATE ", "KEY-----\nb3BlbnNza");
+    let out = scrub_str(pem);
+    assert!(!out.contains("b3BlbnNza"), "key body leaked: {out}");
+}
+
+#[test]
 fn scrubs_nested_secret_in_json() {
     let v = serde_json::json!({"auth": {"token": "xyz"}, "ok": "keep"});
     let out = scrub_value(v, &Scrubbers::build());
@@ -257,6 +286,72 @@ fn scrub_event_drops_identifying_fields() {
     ] {
         assert!(!out.contains(secret), "{secret} leaked: {out}");
     }
+}
+
+/// Every free-text field an event has, each holding the secret with nothing around
+/// it for a pattern to recognise: whatever isn't scrubbed text must be gone.
+#[test]
+fn scrub_event_leaves_no_unscrubbed_field() {
+    use sentry::protocol::{Breadcrumb, Exception, Frame, Mechanism, Stacktrace, Thread};
+
+    const SECRET: &str = "hunter2";
+    let secret = || Some(SECRET.to_string());
+    let data = || {
+        let mut map = sentry::protocol::Map::new();
+        map.insert("note".to_string(), Value::String(SECRET.into()));
+        map
+    };
+    let trace = || {
+        Some(Stacktrace {
+            frames: vec![Frame {
+                vars: data(),
+                pre_context: vec![SECRET.into()],
+                context_line: secret(),
+                post_context: vec![SECRET.into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    let mut event = Event {
+        fingerprint: vec![SECRET.into()].into(),
+        culprit: secret(),
+        transaction: secret(),
+        logger: secret(),
+        ..Default::default()
+    };
+    event.modules.insert("m".into(), SECRET.into());
+    event.exception.values.push(Exception {
+        ty: "panic".into(),
+        module: secret(),
+        stacktrace: trace(),
+        raw_stacktrace: trace(),
+        mechanism: Some(Mechanism {
+            ty: "panic".into(),
+            description: secret(),
+            data: data(),
+            handled: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    event.threads.values.push(Thread {
+        name: secret(),
+        stacktrace: trace(),
+        raw_stacktrace: trace(),
+        ..Default::default()
+    });
+    event.breadcrumbs.values.push(Breadcrumb {
+        category: secret(),
+        ..Default::default()
+    });
+
+    scrub_event(&mut event, &Scrubbers::build());
+
+    let out = serde_json::to_string_pretty(&event).expect("serialize");
+    assert!(!out.contains(SECRET), "leaked: {out}");
+    let mechanism = event.exception.values[0].mechanism.as_ref();
+    assert_eq!(mechanism.map(|m| m.ty.as_str()), Some("panic"), "kept");
 }
 
 #[test]

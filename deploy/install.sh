@@ -2,11 +2,15 @@
 # mcp-ssh one-shot installer.
 #
 #   curl -fsSL https://raw.githubusercontent.com/developerz-ai/mcp-ssh/main/deploy/install.sh | sudo bash
+#   … | sudo bash -s -- --upgrade                    # unattended, keeps every setting
+#   … | sudo bash -s -- --upgrade --version 2.2.0    # that release: a pin, or a rollback
 #
-# Downloads the latest .deb from GitHub releases, verifies it against the
-# release's SHA256SUMS, installs it, prompts for the username + password, runs
-# it as a systemd service, and prints how to verify.
-# Re-runnable: it updates the binary, re-applies your settings and restarts.
+# Downloads the .deb from GitHub releases (the latest, or --version) and verifies
+# it against the release's SHA256SUMS. Then either installs it, prompts for the
+# username + password, runs it as a systemd service and prints how to verify
+# (re-runnable: it re-applies your settings), or, with --upgrade, replaces the
+# package, restarts the service and waits for it to answer. --upgrade never
+# prompts, and also works from inside mcp-ssh, whose restart kills this script.
 set -euo pipefail
 
 REPO="developerz-ai/mcp-ssh"
@@ -16,6 +20,23 @@ ENV_FILE="$CONF_DIR/mcp-ssh.env"
 OVERRIDE_DIR="/etc/systemd/system/mcp-ssh.service.d"
 
 die() { echo "error: $*" >&2; exit 1; }
+
+UPGRADE=false
+VERSION=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --upgrade) UPGRADE=true ;;
+    --version)
+      VERSION="${2:-}"
+      VERSION="${VERSION#v}"
+      [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
+        || die "--version needs a release number, like 2.2.0"
+      shift
+      ;;
+    *) die "unknown argument '$1' (usage: install.sh [--upgrade] [--version X.Y.Z])" ;;
+  esac
+  shift
+done
 
 [ "$(id -u)" -eq 0 ] || die "run as root (use: curl -fsSL … | sudo bash)"
 
@@ -35,23 +56,182 @@ toml_escape() {
   printf '%s' "$s"
 }
 
+# Wait up to $1 seconds for the running server to answer /healthz. Asks the
+# kernel where it listens, so any bind address or port the operator set works.
+wait_healthy() {
+  local deadline=$((SECONDS + $1)) pid addr
+  while :; do
+    pid="$(systemctl show -p MainPID --value mcp-ssh)"
+    addr="$(ss -Hltnp | awk -v pid="pid=$pid," 'index($0, pid) { sub(/^\*/, "[::]", $4); print $4; exit }')"
+    if [ -n "$addr" ] && curl -fsS -m 5 -o /dev/null "http://$addr/healthz" 2>/dev/null; then
+      return 0
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+}
+
+# The same, just after a (re)start; shows the server's log if it does not come up.
+came_up() {
+  if wait_healthy 15; then return 0; fi
+  echo "--- journalctl -u mcp-ssh"
+  journalctl -u mcp-ssh -o cat --no-pager -n 15
+  echo "---"
+  return 1
+}
+
+# A variable as the service gets it: the env files win over Environment=.
+service_env() { # name
+  {
+    systemctl show -p Environment --value mcp-ssh | tr ' ' '\n'
+    systemctl show -p EnvironmentFiles --value mcp-ssh | sed 's/ (ignore_errors=.*//' \
+      | xargs -rd '\n' grep -hs '' || true
+  } | sed -nE "s/^[[:space:]\"']*$1=[\"']?([^\"']*[^\"'[:space:]])[\"']?[[:space:]]*\$/\\1/p" | tail -n1
+}
+
+# The real path of a file named in the service's settings, where a relative one
+# starts from its working directory.
+service_path() { # path
+  local dir
+  dir="$(systemctl show -p WorkingDirectory --value mcp-ssh)"
+  dir="${dir#!}" # "!": the directory may be missing, and then it is /
+  if [ "$dir" = '~' ]; then
+    dir="$(getent passwd "$(systemctl show -p User --value mcp-ssh)" | cut -d: -f6)"
+  fi
+  (cd "${dir:-/}" 2>/dev/null || cd /; realpath -m "$1")
+}
+
+# Where the server keeps its database, resolved as the server does. The real path:
+# SQLite keeps the write-ahead log beside that, not beside a symlink.
+database() {
+  local db conf
+  db="$(service_env MCP_SSH_DB)"
+  if [ -z "$db" ]; then
+    conf="$(service_env MCP_SSH_CONFIG)"
+    db="$(sed -nE "s/^[[:space:]]*[\"']?db_path[\"']?[[:space:]]*=[[:space:]]*[\"']([^\"']+).*/\\1/p" \
+      "$(service_path "${conf:-$CONF}")" 2>/dev/null)" || true
+  fi
+  service_path "${db:-/var/lib/mcp-ssh/mcp-ssh.db}"
+}
+
+# The part of --upgrade that restarts the service. It runs as
+# mcp-ssh-upgrade.service: the agent's shell lives in mcp-ssh.service's cgroup,
+# where the restart would kill it before it could check the result.
+apply_upgrade() { # <work dir> <deb> <new version> <previous version>
+  local restart=true
+  # shellcheck disable=SC2064 # expand now: $1 is gone when the trap runs
+  trap "rm -rf '$1'" EXIT
+  if ! systemctl is-enabled -q mcp-ssh; then
+    case "$(systemctl show -p ActiveState --value mcp-ssh)" in
+      inactive | failed) restart=false ;;
+    esac
+  fi
+  apt-get install -q -y --allow-downgrades -o DPkg::Lock::Timeout=300 "$2" \
+    || die "could not install mcp-ssh $3; the service was not restarted"
+  systemctl daemon-reload
+  if ! "$restart"; then
+    echo "mcp-ssh $3 is installed (was $4). The service was stopped and disabled, and stays so."
+    return
+  fi
+  # A failed start is not the verdict yet: systemd keeps trying.
+  systemctl restart mcp-ssh || true
+  came_up || die "mcp-ssh $3 (was $4) is installed but does not answer /healthz; its log is above." \
+    "Fix that and run --upgrade again, or go back with --upgrade --version <release>"
+  echo "mcp-ssh $3 is up (was $4)."
+}
+
+# Replace the installed package ($INSTALLED) with $DEB, in $WORK.
+upgrade() {
+  local new="${DEB_NAME#mcp-ssh_}" wait=(--wait) failed=false pid db since
+  new="${new%_*}"
+  # A restart ends every job, so not for nothing. A running binary that was
+  # replaced on disk no longer reads as /usr/bin/mcp-ssh.
+  pid="$(systemctl show -p MainPID --value mcp-ssh)"
+  if [ "$new" = "$INSTALLED" ] && [ "$(readlink "/proc/$pid/exe")" = /usr/bin/mcp-ssh ] \
+    && wait_healthy 0; then
+    echo "mcp-ssh $new is already installed and up. Nothing to do."
+    return
+  fi
+  # A release older than the database's schema refuses to start. Ask the new
+  # binary now, before anything changes, and about a copy: releases up to 2.2.0
+  # can delete a running server's write-ahead log when they close the database.
+  db="$(database)"
+  if [ -f "$db" ]; then
+    dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/mcp-ssh >"$WORK/mcp-ssh"
+    chmod 700 "$WORK/mcp-ssh"
+    cp "$db" "$WORK/probe.db"
+    if [ -f "$db-wal" ]; then cp "$db-wal" "$WORK/probe.db-wal"; fi
+    MCP_SSH_DB="$WORK/probe.db" "$WORK/mcp-ssh" sessions >"$WORK/probe" 2>&1 || true
+    rm -f "$WORK"/probe.db*
+  fi
+  if grep -qsF 'newer than this binary supports' "$WORK/probe"; then
+    die "mcp-ssh $new can't open the database: a later release changed its schema. Nothing" \
+      "was touched. Restore the snapshot from before that change first (docs/deploy.md, Roll back)"
+  fi
+
+  {
+    echo 'set -euo pipefail'
+    declare -f die wait_healthy came_up apply_upgrade
+    # shellcheck disable=SC2016 # expanded by the unit's shell
+    echo 'apply_upgrade "$@"'
+  } >"$WORK/apply.sh"
+  # Waiting is pointless from inside the service: the restart ends the wait.
+  if grep -q '/mcp-ssh\.service' /proc/self/cgroup; then wait=(); fi
+  since="@$(date +%s)"
+  trap - EXIT # from here the unit removes $WORK
+  systemd-run --unit=mcp-ssh-upgrade --collect --quiet "${wait[@]}" \
+    --setenv=DEBIAN_FRONTEND=noninteractive \
+    /bin/bash "$WORK/apply.sh" "$WORK" "$DEB" "$new" "$INSTALLED" || failed=true
+  if "$failed"; then
+    rm -rf "$WORK"
+  elif [ "${#wait[@]}" -eq 0 ]; then
+    cat <<EOF
+==> Upgrading $INSTALLED → $new in mcp-ssh-upgrade.service. In a few seconds
+    mcp-ssh restarts: this connection drops and every running job ends.
+    Reconnect, then read the result:
+      sudo journalctl -u mcp-ssh-upgrade -o cat -n 20
+EOF
+    return
+  fi
+  journalctl --sync
+  journalctl -u mcp-ssh-upgrade -o cat --no-pager --since "$since"
+  if "$failed"; then die "the upgrade to $new failed (log above)"; fi
+}
+
+# What the chosen mode needs from the host, checked before anything changes.
+if "$UPGRADE"; then
+  INSTALLED="$(dpkg-query -W -f='${db:Status-Status} ${Version}' mcp-ssh 2>/dev/null)" || INSTALLED=""
+  case "$INSTALLED" in
+    "" | not-installed* | config-files*)
+      die "mcp-ssh is not installed here; install it first (run this without --upgrade)" ;;
+  esac
+  INSTALLED="${INSTALLED#* }"
+else
+  { : >"$TTY"; } 2>/dev/null \
+    || die "no terminal to ask for the login on; to upgrade unattended, pass --upgrade"
+fi
+[ -d /run/systemd/system ] || die "this needs systemd"
+command -v ss >/dev/null || die "this needs 'ss': apt-get install iproute2"
+
 echo "==> mcp-ssh installer"
 
-# 1. Download the latest release .deb for this architecture and verify it.
+# 1. Download the release .deb for this architecture and verify it.
 ARCH="$(dpkg --print-architecture)"
 case "$ARCH" in
   amd64|arm64) ;;
   *) die "unsupported architecture '$ARCH' (releases ship amd64 and arm64 only)" ;;
 esac
-echo "==> Fetching latest release for $ARCH …"
-API="https://api.github.com/repos/$REPO/releases/latest"
-RELEASE_JSON="$(curl -fsSL "$API")" || die "could not query GitHub releases"
+echo "==> Fetching ${VERSION:-latest} release for $ARCH …"
+API="https://api.github.com/repos/$REPO/releases/${VERSION:+tags/v}${VERSION:-latest}"
+RELEASE_JSON="$(curl -fsSL "$API")" || die "could not get the ${VERSION:-latest} release from GitHub"
 URL="$(grep -oE "https://[^\"]*_${ARCH}\.deb" <<<"$RELEASE_JSON" | head -n1 || true)"
-[ -n "$URL" ] || die "no .deb asset for $ARCH in the latest release"
+[ -n "$URL" ] || die "no .deb asset for $ARCH in the release"
 SUMS_URL="$(grep -oE 'https://[^"]*/SHA256SUMS' <<<"$RELEASE_JSON" | head -n1 || true)"
-[ -n "$SUMS_URL" ] || die "latest release has no SHA256SUMS asset; refusing to install unverified"
+[ -n "$SUMS_URL" ] || die "the release has no SHA256SUMS asset; refusing to install unverified"
 
-WORK="$(mktemp -d)"
+# Not /tmp: from inside the service that is its PrivateTmp, which the upgrade
+# unit can't see.
+WORK="$(mktemp -d /var/cache/mcp-ssh-install.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 DEB_NAME="$(basename "$URL")"
 DEB="$WORK/$DEB_NAME"
@@ -62,6 +242,11 @@ echo "==> Verifying checksum …"
 grep -E "  ${DEB_NAME//./\\.}\$" "$WORK/SHA256SUMS" >"$WORK/expected" \
   || die "$DEB_NAME is not listed in SHA256SUMS"
 (cd "$WORK" && sha256sum --quiet -c expected) || die "checksum mismatch for $DEB_NAME"
+
+if "$UPGRADE"; then
+  upgrade
+  exit
+fi
 
 # 2. Install (apt resolves the .deb's own dependencies).
 echo "==> Installing the package …"
@@ -144,16 +329,14 @@ visudo -cf "$SUDOERS" >/dev/null || { rm -f "$SUDOERS"; die "invalid sudoers ent
 echo "==> Enabling + (re)starting the service …"
 systemctl daemon-reload
 systemctl enable mcp-ssh
-systemctl restart mcp-ssh
-sleep 1
+# A failed start is reported by the check below.
+systemctl restart mcp-ssh || true
 
 # 9. Verify on loopback.
 echo "==> Verifying …"
-if curl -fsS http://127.0.0.1:1337/healthz >/dev/null; then
-  echo "✅ mcp-ssh is up on 127.0.0.1:1337 (running as $RUN_USER)."
-else
-  echo "⚠️  Service did not answer yet — check: journalctl -u mcp-ssh -e" >&2
-fi
+came_up || die "mcp-ssh is installed but does not answer /healthz; its log is above." \
+  "Fix that, then: systemctl restart mcp-ssh"
+echo "✅ mcp-ssh is up on 127.0.0.1:1337 (running as $RUN_USER)."
 
 cat <<EOF
 

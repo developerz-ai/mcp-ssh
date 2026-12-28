@@ -2,7 +2,7 @@
 //! tracks ([`kill_job`]) and for one it only has a row for ([`kill_persisted`]).
 use std::io;
 
-use super::{Escalation, Kill, Probe, escalate, persisted_group, probe};
+use super::{Escalation, Kill, Probe, escalate, persisted_group, probe_leftovers};
 use crate::jobs::{Job, JobId, JobRepo, JobState, JobStatus, ProcessGroupId};
 
 /// What a kill decided. Rendered by its callers — `job(action="kill")` and
@@ -35,21 +35,26 @@ pub(crate) enum KillOutcome {
 
 /// Kill a job this process tracks. A running job's group is escalated (its
 /// `reason` becomes the job's final error once the waiter sees it die — see
-/// [`blamed`]); a finished one is probed for leftovers and those are killed.
+/// [`blamed`]); a finished one has whatever it left running killed.
 pub(in crate::jobs) async fn kill_job(job: &Job, reason: &'static str) -> KillOutcome {
-    let state = job.state.lock().await.clone();
-    let Some(pgid) = job.pgid else {
-        return match state {
-            JobState::Running => KillOutcome::NoProcessGroup,
-            finished => KillOutcome::NotRunning {
-                status: status_word(&finished).to_string(),
-            },
-        };
-    };
     let how = how_to_kill(job.interactive);
-    match state {
-        JobState::Running => running_outcome(blamed(job, reason, escalate(pgid, how)).await, pgid),
-        finished => leftovers(pgid, how, status_word(&finished)).await,
+    // Read under one lock, as the supervisor writes them: a job never looks
+    // `Running` with its group already forgotten.
+    let (state, pgid) = {
+        let state = job.state.lock().await;
+        (state.clone(), *job.pgid.lock().await)
+    };
+    match (state, pgid) {
+        (JobState::Running, None) => KillOutcome::NoProcessGroup,
+        (JobState::Running, Some(pgid)) => {
+            running_outcome(blamed(job, reason, escalate(pgid, how)).await, pgid)
+        }
+        (finished, _) => {
+            let outcome = kill_leftovers(job.leftovers().await, how, status_word(&finished)).await;
+            // Look again, so a group just killed is forgotten now.
+            job.leftovers().await;
+            outcome
+        }
     }
 }
 
@@ -122,12 +127,17 @@ pub(crate) async fn kill_persisted(
     let group = persisted_group(Some(raw), target.boot_id.as_deref());
     let how = how_to_kill(target.interactive);
     if !running {
-        return Ok(match group {
-            Some(pgid) => leftovers(pgid, how, &target.status).await,
-            None => KillOutcome::NotRunning {
-                status: target.status,
-            },
-        });
+        let left = group.filter(|&pgid| !matches!(probe_leftovers(pgid), Probe::Gone));
+        let outcome = kill_leftovers(left, how, &target.status).await;
+        // Seen gone: the row must not name the group to a later kill.
+        if matches!(
+            outcome,
+            KillOutcome::NotRunning { .. } | KillOutcome::KilledLeftovers
+        ) && let Err(error) = repo.forget_groups(vec![id.clone()]).await
+        {
+            tracing::warn!(%error, id = %id, "failed to forget a finished job's group");
+        }
+        return Ok(outcome);
     }
     // A running row from a previous boot: its group cannot exist any more.
     let outcome = match group {
@@ -150,18 +160,17 @@ fn running_outcome(escalation: Escalation, pgid: ProcessGroupId) -> KillOutcome 
     }
 }
 
-/// A finished job: kill whatever its group still holds.
-async fn leftovers(pgid: ProcessGroupId, how: Kill, status: &str) -> KillOutcome {
-    match probe(pgid) {
-        Probe::Gone => KillOutcome::NotRunning {
+/// A finished job: kill what it `left` running, if anything.
+async fn kill_leftovers(left: Option<ProcessGroupId>, how: Kill, status: &str) -> KillOutcome {
+    let Some(pgid) = left else {
+        return KillOutcome::NotRunning {
             status: status.to_string(),
-        },
-        Probe::Unknown(error) => KillOutcome::NotSignalled { error },
-        Probe::Alive => match escalate(pgid, how).await {
-            Escalation::Gone => KillOutcome::KilledLeftovers,
-            Escalation::Survived => KillOutcome::Survived { pgid },
-            Escalation::Unknown(error) => KillOutcome::NotSignalled { error },
-        },
+        };
+    };
+    match escalate(pgid, how).await {
+        Escalation::Gone => KillOutcome::KilledLeftovers,
+        Escalation::Survived => KillOutcome::Survived { pgid },
+        Escalation::Unknown(error) => KillOutcome::NotSignalled { error },
     }
 }
 

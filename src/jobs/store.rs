@@ -57,10 +57,11 @@ impl JobRepo {
     }
 
     /// Record a newly launched job as `running`. `meta` holds the normalized title
-    /// (never command text) and the agent that started it; `pgid` + `boot_id` are persisted so `mcp-ssh job kill`
-    /// can signal the group after the launching process is gone — and refuse to
-    /// once the host has rebooted and the number may name another group.
-    /// `interactive` is persisted so that kill escalates as a live one would.
+    /// (never command text) and the agent that started it. The rest is for a later
+    /// `mcp-ssh job kill`: `pgid` to signal once the launching process is gone,
+    /// `boot_id` to refuse after a reboot, when the number may name another group,
+    /// and `interactive` to escalate as a live kill would. The kernel giving out
+    /// `pgid` proves any older group with that number gone, so no other row keeps it.
     pub(super) async fn insert_running(
         &self,
         id: &JobId,
@@ -81,6 +82,7 @@ impl JobRepo {
             .map(str::to_string);
         self.db
             .call(move |conn| {
+                conn.execute("UPDATE jobs SET pgid = NULL WHERE pgid = ?1", [pgid])?;
                 conn.execute(
                     "INSERT INTO jobs \
                      (id, title, status, started_unix, pgid, boot_id, interactive, \
@@ -107,21 +109,30 @@ impl JobRepo {
     /// status first: the tail is the part that can fail (an unreadable log), and it
     /// must never leave the row reading `running`. Only a row still `running` is
     /// finished — a `failed` already written by a kill or the reconcile keeps its
-    /// reason. Best effort: failures are logged, never propagated.
-    pub(super) async fn finish(&self, id: &JobId, log_path: &Path, state: &JobState) {
+    /// reason. `left` is the group if the job left something running in it, else the
+    /// row stops naming one. Best effort: failures are logged, never propagated.
+    pub(super) async fn finish(
+        &self,
+        id: &JobId,
+        log_path: &Path,
+        state: &JobState,
+        left: Option<ProcessGroupId>,
+    ) {
         let (status, code, error) = state_columns(state);
+        let left = left.map(|pgid| i64::from(pgid.get()));
         let row_id = id.as_ref().to_string();
         let updated = self
             .db
             .call(move |conn| {
                 conn.execute(
-                    "UPDATE jobs SET status = ?1, code = ?2, error = ?3, finished_unix = ?4 \
-                     WHERE id = ?5 AND status = ?6",
+                    "UPDATE jobs SET status = ?1, code = ?2, error = ?3, finished_unix = ?4, \
+                     pgid = ?5 WHERE id = ?6 AND status = ?7",
                     rusqlite::params![
                         status,
                         code,
                         error,
                         now_unix(),
+                        left,
                         row_id,
                         JobStatus::Running.as_str()
                     ],
@@ -173,7 +184,7 @@ impl JobRepo {
                                 r.get::<_, Option<i64>>(1)?,
                                 r.get::<_, Option<String>>(2)?,
                             ),
-                            tail: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            tail: r.get(3)?,
                         })
                     },
                 )

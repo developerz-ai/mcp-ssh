@@ -1,24 +1,7 @@
-//! Bulk revocation and the reaper's sweeps of expired tokens and stale clients.
-//! Counts only — no token value is ever read.
-use rusqlite::{Transaction, TransactionBehavior};
-
+//! The reaper's sweeps of expired tokens and stale clients. Counts only — no token
+//! value is ever read.
 use super::{CLIENT_GRACE, secs};
 use crate::db::Db;
-
-/// End every login: all access and refresh tokens (and tombstones). Returns how
-/// many tokens went away — a count only. Registered clients stay: they hold no
-/// credential and can log in again. Used by `set-auth` and `sessions --revoke`.
-pub async fn revoke_all(db: &Db) -> rusqlite::Result<usize> {
-    db.call(|conn| {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let access = tx.execute("DELETE FROM access_tokens", [])?;
-        let refresh = tx.execute("DELETE FROM refresh_tokens", [])?;
-        tx.execute("DELETE FROM refresh_tombstones", [])?;
-        tx.commit()?;
-        Ok(access + refresh)
-    })
-    .await
-}
 
 /// Drop every access token whose expiry has passed. Returns how many rows went
 /// away — a count only, never a token value. Run periodically by the reaper:

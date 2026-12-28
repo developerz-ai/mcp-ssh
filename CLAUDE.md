@@ -27,15 +27,16 @@
 | Lang | Rust 2024, toolchain pinned to 1.100.0 (`rust-toolchain.toml` = `Cargo.toml` `rust-version` = Dockerfile base; bump together) |
 | Runtime | tokio |
 | HTTP | axum 0.8 |
-| MCP | rmcp 3.9 (Streamable HTTP server transport) |
+| MCP | rmcp 3 (Streamable HTTP server transport) |
 | Durable state | SQLite via `rusqlite` (`bundled` — compiled in, no system libsqlite). OAuth tokens (hashed) + clients + job metadata durable across restarts; schema versioned by `PRAGMA user_version` |
 | Errors | thiserror (domain) + anyhow (main boundary) |
 | Logging | tracing |
 | Auth | OAuth 2.1 (MCP spec) only: `/mcp` is bearer-only; the operator logs in on the `/authorize` consent page. No HTTP Basic anywhere |
 | TLS | reverse proxy — **not** in the binary |
-| CLI | `mcp-ssh serve`, `mcp-ssh set-auth <user>` (revokes every session), `mcp-ssh jobs [--all]`, `mcp-ssh job kill <id>`, `mcp-ssh sessions [--revoke]` |
+| Health | `/healthz`: no auth, outside the `Host` allowlist; 200, or 503 when the database cannot be read |
+| CLI | `mcp-ssh serve [--port N]`, `mcp-ssh set-auth <user>` (revokes every session), `mcp-ssh jobs [--all]`, `mcp-ssh job kill <id>`, `mcp-ssh sessions [--revoke [AGENT]]` (every session, or one agent's by its label), `mcp-ssh backup <dest>` (copies the live database) |
 
-Deps pinned to latest stable at implementation time.
+`Cargo.lock` holds the exact versions; build with `--locked`.
 
 ## Finding code: ulsp
 
@@ -46,15 +47,16 @@ Ask the `ulsp` MCP server before a grep and read loop: `explore` for where somet
 | Task | Command |
 |---|---|
 | First-time setup (`cargo build --locked`; seeds `.env` from `.env.example` if absent) | `bin/setup` |
-| Full gate (fmt --check + clippy --locked --all-targets -D warnings + cargo test --locked; e2e + dev_scripts included) | `bin/check` |
+| Full gate (fmt --check + clippy --locked --all-targets -D warnings + cargo test --locked, e2e included). Exit 0 or 79 = green (79: the private-word check is left to CI), 75 = could not grade, 1 = red | `bin/check` |
 | Run locally (watch + reload, loads `.env`, state in `.local/`) | `bin/dev` |
 | Stop `bin/dev` (targets the pid in `.local/dev.pid` and its children only, args-checked — never a name-based hunt for `mcp-ssh serve`) | `bin/stop` |
 | End-to-end suite only (real binary over HTTP, `--test-threads=1`) | `bin/e2e` |
-| Mint a bearer for a headless client (OAuth PKCE, creds from `.env`) | `bin/mcp-token` |
+| Mint a bearer for a headless client (OAuth PKCE, creds from the environment or `.env`) | `bin/mcp-token` |
+| Prepare a release: bump the version, roll the changelog; never commits, tags or pushes | `bin/release X.Y.Z` |
 | Build / test / single test / format + lint | `cargo build` / `cargo test` / `cargo test <pattern>` / `cargo fmt && cargo clippy` |
 | Run the binary | `cargo run -- serve` |
 
-No git hooks: run `bin/check` before opening a pull request. CI runs the same three commands.
+No git hooks: run `bin/check` before opening a pull request. CI runs the same three commands, plus `cargo audit`, shellcheck, and the image and `.deb` builds.
 Secrets and local config: copy `.env.example` → `.env`; `.env` is gitignored.
 
 ## Module map
@@ -71,7 +73,7 @@ Read [`docs/execution-model.md`](docs/execution-model.md) before you change job 
 
 ## MCP tool design
 
-**Constant, heavily-parametrized surface — 3 resource-oriented tools.** Group by resource; push composition into params (`action`, `cursor`, `limit`, `recursive`, `timeout`, `bg`, `interactive`) — do **NOT** add more tools; new capability = a new param or `action`, almost always.
+**Constant, heavily-parametrized surface — 3 resource-oriented tools.** Group by resource; push composition into params (`action`, `cursor`, `limit`, `recursive`, `timeout`, `wait`, `bg`, `interactive`) — do **NOT** add more tools; new capability = a new param or `action`, almost always.
 
 Args are strict: `#[serde(deny_unknown_fields)]` on all three; a `job` `action` *string* naming no action is an error listing `poll|list|kill` (only a non-string placeholder or a missing `action` falls back to `list`). Agent-facing wording lives only in `src/tools/` (`render.rs`, `job_render.rs`, the tool descriptions in `mod.rs`).
 
@@ -80,8 +82,8 @@ Current tools (three, constant):
 | Tool | Params | Does |
 |---|---|---|
 | `bash` | `cmd`, `cwd?`, `timeout?`, `bg?`, `interactive?`, `title?` | run a command; inline if fast, else a job id (`bg` backgrounds at once; `timeout` ≤600; `interactive` sources `~/.bashrc` via `bash -ic` for aliases/version managers, default fast `sh -c`; `title` labels the job id as `<title>-HH-MM-SS`) |
-| `job` | `action?`, `id?`, `cursor?`, `limit?` | jobs by `action`: `poll` (newest-first page, byte cursor), `list` (default; presence line of agents active in 15 min, then newest first with `by` = `you`/agent label, ≤200 per page, offset cursor), `kill` (typed outcome). Another agent's job is pollable/killable; the reply names its owner |
-| `file` | `action`, `path?`, `content?`, `pattern?`, `recursive?`, `src?`, `dest?`, `cursor?`, `limit?` | file ops by `action`: `read` (by line, ≤1000/64 KiB a page)/`write` (atomic)/`append`/`delete` (non-empty dir needs `recursive=true`; symlinks never followed)/`list`/`grep`/`move` (never overwrites) |
+| `job` | `action?`, `id?`, `cursor?`, `limit?`, `wait?` | jobs by `action`: `poll` (newest-first page, byte cursor; `wait=N` first waits up to N seconds for the job to finish), `list` (default; presence line of agents active in 15 min, then newest first with `by` = `you`/agent label, ≤200 per page, offset cursor), `kill` (typed outcome). Another agent's job is pollable/killable; the reply names its owner |
+| `file` | `action`, `path?`, `content?`, `pattern?`, `recursive?`, `old?`, `new?`, `replace_all?`, `src?`, `dest?`, `cursor?`, `limit?` | file ops by `action`: `read` (by line, ≤1000/64 KiB a page)/`write` (atomic)/`edit` (atomic; swaps the exact text `old` for `new`; more than one match needs `replace_all=true`)/`append`/`delete` (non-empty dir needs `recursive=true`; symlinks never followed)/`list`/`grep`/`move` (never overwrites) |
 
 ## Conventions
 
@@ -103,13 +105,13 @@ The bar: idiomatic, boring, readable Rust — SOLID, SRP, tested code; no spaghe
 
 - Unit: pure logic (config validation, job pagination, path handling) under `#[cfg(test)]` — in the file, or a sibling `tests.rs` once that keeps the file under the LOC limit.
 - In-process: `src/app_tests.rs` drives the axum router (auth, host guard, OAuth, MCP JSON-RPC) with `tower::ServiceExt::oneshot`, no socket.
-- End-to-end: `tests/e2e/` (`bin/e2e`, also part of `bin/check` and CI) boots the real `mcp-ssh serve` binary per test on an ephemeral port with tempdir state, driven over HTTP — one scenario per top audit finding.
+- End-to-end: `tests/e2e/` (`bin/e2e`, also part of `bin/check` and CI) boots the real `mcp-ssh serve` binary per test on an ephemeral port with tempdir state, driven over HTTP — one file per area.
 - Public tree: `tests/public_tree.rs` scans every tracked file (minus `.dz/`) for facts about our own infrastructure; a failure names the file, never the value.
 - Tested code is the default, not the exception. New behavior ships with the test that proves it. Never an unbounded writer (`yes`) in a test — use sparse files.
 
 ## Changelog
 
-`CHANGELOG.md` is the index; each release's notes are `docs/changelog/<version>.md`. A pull request with a user-visible change adds its line to `docs/changelog/unreleased.md`.
+`CHANGELOG.md` is the index; each release's notes are `docs/changelog/<version>.md`. A pull request with a user-visible change adds its line to `docs/changelog/unreleased.md`; `bin/release` rolls it into the release's page.
 
 ## Context (not in code)
 
@@ -120,4 +122,4 @@ The bar: idiomatic, boring, readable Rust — SOLID, SRP, tested code; no spaghe
 
 ## Note
 
-No git worktrees — work directly in this checkout. A task big enough for subagents runs them as a team in this same checkout, split into disjoint pieces so no two agents touch the same files.
+No git worktrees — work directly in this checkout. A task big enough for subagents runs them as a team in this same checkout, split so no two agents touch the same files; `/feature` has the workflow.

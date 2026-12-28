@@ -50,6 +50,21 @@ async fn panicking_closure_is_an_error_and_the_connection_survives() {
     assert_eq!(one, 1);
 }
 
+#[tokio::test]
+async fn ping_reads_the_file_so_it_fails_once_that_is_no_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ping.db");
+    Db::open(&path).unwrap().ping().await.unwrap();
+
+    // Outside WAL mode SQLite checks its cache against the file on every read.
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let db = Db::wrap(conn);
+    db.ping().await.unwrap();
+    std::fs::write(&path, "not a database. ".repeat(64)).unwrap();
+    assert!(db.ping().await.is_err());
+}
+
 #[test]
 fn open_creates_the_database_and_its_wal_owner_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -234,7 +249,7 @@ fn a_failing_migration_step_rolls_back_and_leaves_the_version() {
                             started_unix INTEGER NOT NULL, boot_id TEXT);",
     )
     .unwrap();
-    assert!(migrate(&mut conn).is_err());
+    assert!(migrate(&mut conn, None).is_err());
     assert_eq!(user_version(&conn).unwrap(), 1, "version not bumped");
 }
 
@@ -314,4 +329,77 @@ async fn v7_adds_owner_and_presence_columns_empty_for_existing_rows() {
         .unwrap();
     assert_eq!(job_owner, None);
     assert_eq!(client, (None, None));
+}
+
+/// An upgrade is all or nothing: when a later step fails, the steps before it are
+/// undone too, so the release that ran until now still opens the database.
+#[test]
+fn a_failed_upgrade_leaves_the_database_at_the_version_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    legacy_v0(&path);
+    // The last step adds this column: it fails after six steps have run.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE clients ADD COLUMN client_name TEXT")
+        .unwrap();
+
+    assert!(Db::open(&path).is_err());
+
+    assert_eq!(version_of(&path), 0);
+    let bearer: String = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT token FROM access_tokens", [], |r| r.get(0))
+        .expect("the old table, with its row");
+    assert_eq!(bearer, "plaintext-bearer");
+}
+
+/// Switching a database to WAL upgrades a read lock, and SQLite answers a
+/// conflict there with "database is locked" at once, whatever `busy_timeout` says.
+#[test]
+fn two_first_opens_at_once_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..150 {
+        let path = dir.path().join(format!("{round}.db"));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let open = || {
+                start.wait();
+                Db::open(&path).map(drop)
+            };
+            let (a, b) = (s.spawn(open), s.spawn(open));
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+    }
+}
+
+/// A write far past the auto-checkpoint size (an upgrade rebuilding `jobs`, or any
+/// write while a backup reads) must not leave a WAL of that size for good.
+#[tokio::test]
+async fn the_wal_shrinks_back_after_a_large_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal.db");
+    let db = Db::open(&path).unwrap();
+    let wal = sibling(&path, "-wal");
+    db.call(|c| {
+        c.execute_batch(
+            "CREATE TABLE big (x BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 24)
+             INSERT INTO big SELECT zeroblob(1048576) FROM n;",
+        )
+    })
+    .await
+    .unwrap();
+    let grown = std::fs::metadata(&wal).unwrap().len();
+    db.call(|c| {
+        c.execute_batch("DELETE FROM big WHERE rowid = 1; DELETE FROM big WHERE rowid = 2;")
+    })
+    .await
+    .unwrap();
+    let settled = std::fs::metadata(&wal).unwrap().len();
+    assert!(
+        grown > 20 << 20 && settled <= 8 << 20,
+        "grown to {grown}, settled at {settled}"
+    );
 }

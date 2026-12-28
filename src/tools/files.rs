@@ -1,18 +1,30 @@
-//! File operations, executed locally as the service user. Read/write/move go
+//! File operations, executed locally as the service user. Read/write/edit/move go
 //! through `tokio::fs`; list/grep shell out to `ls`/`find`/`grep` rather than
 //! reimplementing them — bounded by the runner in [`shell`].
 //!
 //! Ops return *facts* — a [`FileOutcome`] or a typed [`FileError`] — never a
 //! finished sentence. The agent-facing wording, and every hint that names the
 //! `file` tool's own actions, is rendered by the adapter in [`super`].
+use std::path::Path;
+
 use tokio::fs;
 
+mod access;
+mod edit;
+mod guards;
+mod open;
 mod read;
 mod remove;
 mod rename;
 mod shell;
+#[cfg(test)]
+mod steps_tests;
+mod sys;
 mod write;
 
+pub(in crate::tools) use edit::MAX_EDIT_BYTES;
+pub use edit::edit;
+pub use guards::FileGuards;
 pub use read::read;
 pub use remove::delete;
 pub use rename::rename;
@@ -41,6 +53,10 @@ pub enum FileOutcome {
     Appended {
         path: String,
         bytes: usize,
+    },
+    Edited {
+        path: String,
+        replacements: usize,
     },
     Deleted {
         path: String,
@@ -106,8 +122,32 @@ pub enum FileError {
     /// A device, FIFO or socket: reading one can block forever or never end.
     #[error("{path} is not a regular file")]
     NotRegularFile { path: String },
+    /// The server's own database, or a directory that holds it.
+    #[error("{path} is, or holds, the live database")]
+    LiveDatabase { path: String },
     #[error("read {path}: timed out after {secs}s")]
     ReadTimedOut { path: String, secs: u64 },
+    #[error("{path} is not valid UTF-8")]
+    NotUtf8 { path: String },
+    #[error("{path} is too large to edit")]
+    TooLargeToEdit { path: String },
+    /// `crlf`: the text spans lines and the file ends them in CRLF, which `read`
+    /// strips — so the text was right as far as the agent could see.
+    #[error("text not found in {path}")]
+    TextNotFound { path: String, crlf: bool },
+    #[error("text occurs at least {at_least} times in {path}")]
+    TextNotUnique { path: String, at_least: usize },
+    /// By a program outside this server, or the path now leads to another file.
+    #[error("{path} changed meanwhile")]
+    ChangedMeanwhile { path: String },
+    /// The new file would have been open to others than the old one.
+    #[error("{op} {path}: {source}")]
+    AccessNotKept {
+        op: &'static str,
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("{path} is a non-empty directory")]
     DirectoryNotEmpty { path: String },
     #[error("grep {path}: is a directory")]
@@ -151,7 +191,7 @@ const MAX_FIND_DEPTH: u32 = 20;
 /// a bare `ENOENT` the agent then has to diagnose. A no-op when the parent already
 /// exists or the path has none (a bare filename in the cwd).
 async fn ensure_parent(path: &str) -> Result<(), FileError> {
-    if let Some(parent) = std::path::Path::new(path).parent()
+    if let Some(parent) = Path::new(path).parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
@@ -171,12 +211,21 @@ pub async fn list(path: &str, recursive: bool) -> Result<FileOutcome, FileError>
         } else {
             path.to_string()
         };
+        // `-H`: a symlinked `path` means the directory it names; links met on the
+        // way down are not followed.
         // `-maxdepth` (after the starting point, before any test → no find warning)
         // caps how far the walk descends, so a deep tree can't recurse without bound.
         let depth = MAX_FIND_DEPTH.to_string();
-        sh("find", &[&path, "-maxdepth", &depth]).await
+        sh("find", &["-H", &path, "-maxdepth", &depth]).await
     } else {
-        sh("ls", &["-la", "--", path]).await
+        // A symlink to a directory lists the directory, as `ls` does without `-l`.
+        let args = [
+            "-la",
+            "--dereference-command-line-symlink-to-dir",
+            "--",
+            path,
+        ];
+        sh("ls", &args).await
     };
     listing(run, "list", path)
 }

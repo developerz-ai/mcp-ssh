@@ -1,10 +1,12 @@
-//! Schema versioning: the ordered, forward-only migration steps and the loop that
-//! applies them, each in its own `BEGIN IMMEDIATE` transaction.
+//! Schema versioning: the ordered, forward-only migration steps, and `migrate`, which
+//! applies the pending ones in a single `BEGIN IMMEDIATE` transaction.
+use std::path::Path;
+
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use super::{DbError, now_unix};
+use super::{DbError, copy, now_unix};
 
-/// A migration step. Runs inside an immediate transaction that also bumps
+/// A migration step. Runs inside the immediate transaction that also sets
 /// `user_version`, so a failed step leaves the database exactly as it was.
 type Migration = fn(&Transaction) -> rusqlite::Result<()>;
 
@@ -27,27 +29,61 @@ pub(super) fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
 }
 
-/// Apply every pending step. Each runs in its own `BEGIN IMMEDIATE`, re-reading
-/// `user_version` under the write lock, so two processes opening at once never
-/// apply a step twice.
-pub(super) fn migrate(conn: &mut Connection) -> Result<(), DbError> {
-    loop {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = user_version(&tx)?;
-        if version > SCHEMA_VERSION {
-            return Err(DbError::NewerSchema {
-                found: version,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        // In range: `version` is 0..=len, so the index cast can't truncate.
-        let Some(step) = MIGRATIONS.get(version as usize) else {
-            return Ok(());
-        };
-        step(&tx)?;
-        tx.pragma_update(None, "user_version", version + 1)?;
-        tx.commit()?;
+/// Bring the schema to [`SCHEMA_VERSION`] in one `BEGIN IMMEDIATE` transaction: every
+/// pending step lands or none does, so a failed or killed upgrade leaves a database
+/// the previous release still opens. `user_version` is read under that write lock, so
+/// two processes opening at once never apply a step twice; the second one waits.
+///
+/// An older binary refuses the result, so a database that already holds tables is
+/// first copied beside `file` (`None`: an in-memory database). The copy is made under
+/// the same lock and is exactly what the steps start from. No copy, no upgrade.
+pub(super) fn migrate(conn: &mut Connection, file: Option<&Path>) -> Result<(), DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = user_version(&tx)?;
+    if version > SCHEMA_VERSION {
+        return Err(DbError::NewerSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
     }
+    // In range: `version` is 0..=len, so the index cast can't truncate.
+    let pending = MIGRATIONS.get(version as usize..).unwrap_or_default();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let snapshot = match file {
+        // Not decided by the version: releases before versioning left it at 0.
+        Some(file) if has_tables(&tx)? => {
+            let taken = copy::before_upgrade(file, version).map_err(|e| DbError::Snapshot {
+                version,
+                cause: Box::new(e),
+            })?;
+            Some(taken)
+        }
+        _ => None,
+    };
+    for step in pending {
+        step(&tx)?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    if let Some(snapshot) = snapshot {
+        tracing::info!(
+            from = version,
+            to = SCHEMA_VERSION,
+            snapshot = %snapshot.display(),
+            "database upgraded; restore the snapshot to go back to the previous release"
+        );
+    }
+    Ok(())
+}
+
+fn has_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table')",
+        [],
+        |r| r.get(0),
+    )
 }
 
 // ---- migration steps (append only) ----

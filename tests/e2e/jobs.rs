@@ -1,11 +1,12 @@
-//! `bash` (inline, auto-background, `bg`, `timeout`, `cwd`) and `job` (poll
-//! paging, list, kill escalation, bounded reads of a huge live log).
+//! `bash` (inline, auto-background, `bg`, `timeout`, `cwd`, a scrubbed
+//! environment) and `job` (poll paging and `wait`, list, kill escalation, bounded
+//! reads of a huge live log).
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use crate::client::{job_id, next_cursor, poll_until};
-use crate::harness::{Server, rss_kib};
+use crate::harness::{PASS, Server, rss_kib};
 
 const GIB: u64 = 1 << 30;
 
@@ -90,6 +91,68 @@ async fn bash_inline_background_and_cwd() {
         )
         .await;
     assert!(r.is_error, "bad cwd must be an error: {r:?}");
+}
+
+/// The server is configured through its environment here, as in Docker: nothing it
+/// starts for an agent may inherit the operator's password — an agent whose
+/// session was revoked could log in again with it.
+#[tokio::test]
+async fn children_never_inherit_the_operators_password() {
+    let server = Server::start().await;
+    let mut s = server.session().await;
+
+    for args in [
+        json!({ "cmd": "env; cat /proc/self/environ" }),
+        json!({ "cmd": "env", "interactive": true, "timeout": 20 }),
+        json!({ "cmd": "env", "bg": true, "title": "bg-env" }),
+    ] {
+        let mut r = s.call("bash", args.clone()).await;
+        if args["bg"] == true {
+            let id = job_id(&r.text, "bg-env");
+            r = s
+                .call("job", json!({ "action": "poll", "id": id, "wait": 20 }))
+                .await;
+        }
+        assert!(!r.is_error && r.text.contains("PATH="), "{args}: {r:?}");
+        assert!(!r.text.contains(PASS), "{args}: leaked the password");
+        assert!(!r.text.contains("MCP_SSH_PASS"), "{args}: {r:?}");
+    }
+
+    // `grep` runs as a child too, and its own environ is one path away.
+    let r = s
+        .call(
+            "file",
+            json!({ "action": "grep", "pattern": "MCP_SSH_PASS", "path": "/proc/self/environ" }),
+        )
+        .await;
+    assert!(!r.is_error && r.text.contains("no matches"), "{r:?}");
+}
+
+/// One `poll` with `wait` replaces a polling loop: it answers when the job ends,
+/// not when the wait runs out.
+#[tokio::test]
+async fn poll_with_wait_returns_when_the_job_ends() {
+    let server = Server::start().await;
+    let mut s = server.session().await;
+    let r = s
+        .call(
+            "bash",
+            json!({ "cmd": "sleep 2; echo built; exit 3", "bg": true, "title": "build" }),
+        )
+        .await;
+    let id = job_id(&r.text, "build");
+    let start = Instant::now();
+    let r = s
+        .call("job", json!({ "action": "poll", "id": id, "wait": 25 }))
+        .await;
+    assert!(
+        r.text.contains("built") && r.text.contains("\"code\":3"),
+        "{r:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "sat out the wait"
+    );
 }
 
 #[tokio::test]

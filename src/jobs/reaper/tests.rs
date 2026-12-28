@@ -22,21 +22,21 @@ async fn plant(repo: &JobRepo, sql: &'static str, params: Vec<rusqlite::types::V
         .unwrap();
 }
 
-fn sleeper() -> (ProcessGroupId, tokio::task::JoinHandle<()>) {
-    let mut child = tokio::process::Command::new("sh")
+/// What a job leaves behind (`server &`): its leader has exited and been reaped,
+/// one process is still in the group.
+async fn leftovers() -> ProcessGroupId {
+    let mut leader = tokio::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 300")
+        .arg("sleep 300 &")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn()
         .unwrap();
-    let pgid = ProcessGroupId::new(child.id().unwrap()).unwrap();
-    let waiter = tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
-    (pgid, waiter)
+    let pgid = ProcessGroupId::new(leader.id().unwrap()).unwrap();
+    leader.wait().await.unwrap();
+    pgid
 }
 
 #[tokio::test]
@@ -68,7 +68,7 @@ async fn reap_orphans_removes_aged_trim_temps_and_keeps_known_logs() {
 async fn each_pass_reconciles_untracked_running_rows() {
     let repo = JobRepo::new(crate::db::Db::memory());
     let jobs = Mutex::new(HashMap::new());
-    let (pgid, waiter) = sleeper();
+    let pgid = leftovers().await;
     plant(
         &repo,
         "INSERT INTO jobs (id, status, started_unix, pgid) VALUES ('live', 'running', 1, ?1), \
@@ -90,7 +90,6 @@ async fn each_pass_reconciles_untracked_running_rows() {
         "and ages from now, not from its start"
     );
     let _ = escalate(pgid, Kill::Immediate).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), waiter).await;
 }
 
 /// K4/K13: an aged-out finished job whose group still holds a process keeps
@@ -100,7 +99,7 @@ async fn an_aged_out_job_with_live_leftovers_is_kept_until_they_exit() {
     let dir = tempfile::tempdir().unwrap();
     let repo = JobRepo::new(crate::db::Db::memory());
     let jobs = Mutex::new(HashMap::new());
-    let (pgid, waiter) = sleeper();
+    let pgid = leftovers().await;
     plant(
         &repo,
         "INSERT INTO jobs (id, status, started_unix, finished_unix, pgid) \
@@ -118,10 +117,43 @@ async fn an_aged_out_job_with_live_leftovers_is_kept_until_they_exit() {
     );
 
     let _ = escalate(pgid, Kill::Immediate).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), waiter).await;
     reap_once(&jobs, &repo, dir.path(), RETENTION_SECS).await;
     assert!(!log.exists());
     assert!(repo.all_ids().await.unwrap().is_empty());
+}
+
+/// A finished row stops naming its group once a pass finds it gone, or finds the
+/// number in use by an unrelated process (here this test's own pid; the reaper only
+/// probes). One that still holds a leftover keeps it.
+#[tokio::test]
+async fn a_pass_forgets_the_groups_of_finished_jobs_that_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = JobRepo::new(crate::db::Db::memory());
+    let jobs = Mutex::new(HashMap::new());
+    let left = leftovers().await;
+    plant(
+        &repo,
+        "INSERT INTO jobs (id, status, started_unix, finished_unix, pgid) VALUES \
+         ('gone', 'exited', ?1, ?1, 2000000000), \
+         ('reused', 'failed', ?1, ?1, ?2), \
+         ('left', 'exited', ?1, ?1, ?3)",
+        vec![
+            now_unix().into(),
+            i64::from(std::process::id()).into(),
+            i64::from(left.get()).into(),
+        ],
+    )
+    .await;
+    reaper_pass(&jobs, &repo, dir.path()).await;
+    let named: Vec<(String, i64)> = repo
+        .reap_rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| Some((row.id.to_string(), row.pgid?)))
+        .collect();
+    assert_eq!(named, [("left".to_string(), i64::from(left.get()))]);
+    let _ = escalate(left, Kill::Immediate).await;
 }
 
 /// Retention runs from the finish: a job that ran for days and just finished
@@ -176,7 +208,7 @@ async fn compact_once_skips_a_log_whose_group_is_still_alive() {
     let dir = tempfile::tempdir().unwrap();
     let repo = JobRepo::new(crate::db::Db::memory());
     let jobs = Mutex::new(HashMap::new());
-    let (pgid, waiter) = sleeper();
+    let pgid = leftovers().await;
     plant(
         &repo,
         "INSERT INTO jobs (id, status, started_unix, pgid) VALUES ('live', 'failed', ?1, ?2)",
@@ -193,7 +225,6 @@ async fn compact_once_skips_a_log_whose_group_is_still_alive() {
     );
 
     let _ = escalate(pgid, Kill::Immediate).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), waiter).await;
     compact_once(&jobs, &repo, dir.path(), 0).await;
     let lines = lines_of(&log).await;
     assert!(lines[0].starts_with(TRIM_MARKER), "marker first: {lines:?}");
