@@ -209,7 +209,9 @@ grep -qF 'no snapshot of it could be written' <<<"$out" || fail "installer hid t
 
 step "the same upgrade again, once there is room"
 rmdir "$STATE/mcp-ssh.db.v5.bak"
-installer --upgrade | grep -qF 'mcp-ssh 9.0.0-1 is up' || fail "upgrade"
+# systemd keeps retrying the start, so it may bring the server up before the installer
+# looks, which then has nothing to do. Either way the new version runs.
+out="$(installer --upgrade 2>&1)" || fail "upgrade: $out"
 expect_running 9.0.0-1 /tmp/new-binary
 expect_kept
 

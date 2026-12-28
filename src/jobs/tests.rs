@@ -1341,8 +1341,9 @@ async fn a_poll_right_after_wait_reports_the_final_state() {
     let store = store_without_reaper();
     sql(&store, REFUSE_STATUS).await;
     let go = store.dir.join("go");
+    // Bounded: a test run that is killed can't say `go`, and leaves the job behind.
     let cmd = format!(
-        "until [ -e '{}' ]; do sleep 0.01; done; echo out; exit 3",
+        "n=0; until [ -e '{}' ] || [ $((n+=1)) -gt 6000 ]; do sleep 0.01; done; echo out; exit 3",
         go.display()
     );
     let id = bg(&store, &cmd).await;
