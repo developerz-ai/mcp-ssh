@@ -379,3 +379,15 @@ jobs:
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.publish.outputs.digest }}
+
+  # The release in the official MCP registry. Last, and nothing waits for it.
+  mcp-registry:
+    needs: [release, image-publish]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/mcp-registry.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/
+    with:
+      tag: ${{ github.ref_name }}

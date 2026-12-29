@@ -140,5 +140,5 @@ fn only_the_publishing_jobs_can_sign() {
         .filter(|(_, lines)| lines.iter().any(|line| line.trim() == "id-token: write"))
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(signing, ["release", "image-publish"]);
+    assert_eq!(signing, ["release", "image-publish", "mcp-registry"]);
 }
