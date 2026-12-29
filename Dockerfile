@@ -33,6 +33,8 @@ RUN useradd --system --create-home --shell /bin/bash mcp-ssh \
     && groupadd --system healthcheck \
     && install -m 2755 -g healthcheck /usr/bin/env /usr/local/bin/healthcheck-env  # see HEALTHCHECK
 USER mcp-ssh
+# The MCP registry reads this to see that the listed image is ours (deploy/mcp-server.json).
+LABEL io.modelcontextprotocol.server.name="io.github.developerz-ai/mcp-ssh"
 # Loopback inside a container is unreachable from `-p`; bind all interfaces.
 # A non-loopback bind makes MCP_SSH_ALLOWED_HOSTS mandatory (startup fails
 # without it): pass it with `-e` or `--env-file`.

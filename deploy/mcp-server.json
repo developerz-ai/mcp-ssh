@@ -1,0 +1,55 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.developerz-ai/mcp-ssh",
+  "title": "mcp-ssh",
+  "description": "Shell and file access for AI agents to one host, over OAuth-protected Streamable HTTP.",
+  "version": "VERSION",
+  "repository": {
+    "url": "https://github.com/developerz-ai/mcp-ssh",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/developerz-ai/mcp-ssh#readme",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "IMAGE",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--publish",
+          "value": "127.0.0.1:1337:1337",
+          "description": "This machine only: the server has no TLS of its own. Remote access needs a TLS proxy"
+        },
+        {
+          "type": "named",
+          "name": "--volume",
+          "value": "mcp-ssh-state:/var/lib/mcp-ssh",
+          "description": "Keeps logins and job history"
+        }
+      ],
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:1337/mcp"
+      },
+      "environmentVariables": [
+        {
+          "name": "MCP_SSH_USER",
+          "description": "Username for the login page",
+          "isRequired": true
+        },
+        {
+          "name": "MCP_SSH_PASS",
+          "description": "Password for the login page. Whoever has it gets a shell in the container: use a strong one",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "MCP_SSH_ALLOWED_HOSTS",
+          "description": "Host names the server answers to",
+          "value": "localhost,127.0.0.1"
+        }
+      ]
+    }
+  ]
+}
