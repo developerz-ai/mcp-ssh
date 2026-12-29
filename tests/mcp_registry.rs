@@ -28,16 +28,10 @@ fn the_image_claims_the_listed_name() {
 fn the_listed_setup_is_not_exposed_without_a_login() {
     let server: Value = serde_json::from_str(&read("deploy/mcp-server.json")).unwrap();
     let package = &server["packages"][0];
-    for argument in package["runtimeArguments"].as_array().unwrap() {
-        if argument["name"] == "--publish" {
-            assert!(
-                argument["value"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("127.0.0.1:")
-            );
-        }
-    }
+    let arguments = package["runtimeArguments"].as_array().unwrap();
+    let publish = arguments.iter().find(|a| a["name"] == "--publish").unwrap();
+    assert_eq!(publish["value"], "127.0.0.1:1337:1337");
+    assert_eq!(package["transport"]["url"], "http://localhost:1337/mcp");
     for name in ["MCP_SSH_USER", "MCP_SSH_PASS"] {
         let variables = package["environmentVariables"].as_array().unwrap();
         let variable = variables.iter().find(|v| v["name"] == name).unwrap();
@@ -46,15 +40,15 @@ fn the_listed_setup_is_not_exposed_without_a_login() {
     }
 }
 
-/// What the script did with `tag`, when the release's image has `labels` and the publisher's
-/// `publish` exits with `publish_exit`.
+/// What the script did with `tag`, when the release's image has `amd64` and `arm64` labels and the
+/// publisher's `publish` exits with `publish_exit`. The stub refuses a publish before the login.
 struct Run {
     ok: bool,
     calls: String,
     published: Value,
 }
 
-fn run(tag: &str, labels: Value, publish_exit: u8) -> Run {
+fn run_arches(tag: &str, amd64: Value, arm64: Value, publish_exit: u8) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let stub = |name: &str, script: &str| {
         let path = dir.path().join(name);
@@ -73,11 +67,15 @@ esac"#,
     let publisher = stub(
         "mcp-publisher",
         r#"echo "publisher $1 $2" >>"$STUBS/calls"
-[ "$1" = publish ] || exit 0
+if [ "$1 $2" = "login github-oidc" ]; then touch "$STUBS/logged-in"; exit 0; fi
+[ -e "$STUBS/logged-in" ] || exit 1
 cp "${@: -1}" "$STUBS/published"
 exit "$PUBLISH_EXIT""#,
     );
-    let images = json!({ "linux/amd64": { "config": { "Labels": labels } } });
+    let images = json!({
+        "linux/amd64": { "config": { "Labels": amd64 } },
+        "linux/arm64": { "config": { "Labels": arm64 } },
+    });
     fs::write(dir.path().join("images"), images.to_string()).unwrap();
 
     let path = format!(
@@ -99,6 +97,11 @@ exit "$PUBLISH_EXIT""#,
         calls: file("calls"),
         published: serde_json::from_str(&file("published")).unwrap_or(Value::Null),
     }
+}
+
+/// `run_arches` with the same labels on both.
+fn run(tag: &str, labels: Value, publish_exit: u8) -> Run {
+    run_arches(tag, labels.clone(), labels, publish_exit)
 }
 
 #[test]
@@ -127,6 +130,13 @@ fn an_unlabelled_release_is_listed_as_a_labelled_copy() {
         run.published["packages"][0]["identifier"],
         "ghcr.io/developerz-ai/mcp-ssh:2.3.1-mcp"
     );
+}
+
+#[test]
+fn one_unlabelled_arch_is_enough_for_a_copy() {
+    let run = run_arches("v2.3.1", json!({ LABEL: NAME }), json!({}), 0);
+    assert!(run.ok);
+    assert!(run.calls.contains("buildx build"));
 }
 
 #[test]
